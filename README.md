@@ -23,4 +23,4 @@ nix flake check  # build, tests, lint
 
 ## License
 
-MIT
+AGPL-3.0-only

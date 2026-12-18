@@ -18,7 +18,7 @@
           subPackages = [ "cmd/sealpost" ];
           meta = {
             description = "Seal artifacts and post them anywhere";
-            license = pkgs.lib.licenses.mit;
+            license = pkgs.lib.licenses.agpl3Only;
             mainProgram = "sealpost";
           };
         };
