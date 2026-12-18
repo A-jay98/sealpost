@@ -492,7 +492,8 @@ static `sealpost` user, `ProtectSystem=strict`,
 `CapabilityBoundingSet=` (empty), `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`,
 `SystemCallFilter=@system-service`, `MemoryDenyWriteExecute`, `ProtectHome`, `UMask=0077`,
 `LoadCredential=` for secrets. Dump units get no credentials and `ReadWritePaths` only on
-their job's `incoming/` and `ready/`, with `UMask=0007`.
+their job's spool directory, with `UMask=0007` (one mount: separate mounts for `incoming/` and
+`ready/` would make the commit rename fail with EXDEV; file modes keep the producer out of the rest).
 
 ## 11. Threat model
 

@@ -34,7 +34,20 @@
         };
       });
 
-      checks = forAll (pkgs: {
+      checks = forAll (pkgs:
+        let
+          sealpost = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+          fakebot = sealpost.overrideAttrs (_: {
+            pname = "sealpost-fakebot";
+            subPackages = [ "internal/telegramtest/cmd/fakebot" ];
+            doCheck = false;
+          });
+          linux = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux;
+        in
+        linux {
+          module-assertions = import ./nix/tests/assertions.nix { inherit pkgs self; };
+          vm = import ./nix/tests/vm.nix { inherit pkgs self fakebot; };
+        } // {
         package = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
         lint = self.packages.${pkgs.stdenv.hostPlatform.system}.default.overrideAttrs (old: {
           pname = "sealpost-lint";

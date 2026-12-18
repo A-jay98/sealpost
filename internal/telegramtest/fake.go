@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -50,6 +51,16 @@ type Fake struct {
 func New() *Fake {
 	f := &Fake{Topics: map[string]int64{}, Calls: map[string]int{}, files: map[string]*Msg{}, next: 100}
 	f.Srv = httptest.NewServer(http.HandlerFunc(f.serve))
+	return f
+}
+
+// NewListener is like New but serves on l, for a standalone fake on a fixed
+// address.
+func NewListener(l net.Listener) *Fake {
+	f := New()
+	f.Srv.Close()
+	f.Srv = &httptest.Server{Listener: l, Config: &http.Server{Handler: http.HandlerFunc(f.serve)}}
+	f.Srv.Start()
 	return f
 }
 
