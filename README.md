@@ -11,7 +11,7 @@ reporters are pluggable; sealing is not. Producers never see encryption keys or
 destination credentials.
 
 **Status: pre-alpha.** Only the project skeleton exists; there is no backup
-logic yet.
+logic yet. See [docs/design.md](docs/design.md) for the v1 design.
 
 ## Development
 
