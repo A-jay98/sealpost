@@ -113,6 +113,7 @@ type locData struct {
 // checkpoint is what Put persists after every sent part.
 type checkpoint struct {
 	SHA256    string      `json:"sha256"` // of the sealed object this belongs to
+	ChatID    int64       `json:"chat_id"`
 	PartBytes int64       `json:"part_bytes"`
 	TopicID   int64       `json:"topic_id"`
 	Parts     []indexPart `json:"parts"`
@@ -139,8 +140,8 @@ func (s *Sink) Put(ctx context.Context, obj plugin.Object, cp plugin.Checkpoint)
 	if _, err := cp.Load(&st); err != nil {
 		return plugin.Locator{}, err
 	}
-	if st.SHA256 != want || st.PartBytes != s.set.PartBytes {
-		st = checkpoint{SHA256: want, PartBytes: s.set.PartBytes} // different object or layout: start over
+	if st.SHA256 != want || st.PartBytes != s.set.PartBytes || st.ChatID != s.set.ChatID {
+		st = checkpoint{SHA256: want, PartBytes: s.set.PartBytes, ChatID: s.set.ChatID} // different object or layout: start over
 	}
 	if st.IndexMsg != 0 {
 		return locator(locData{s.set.ChatID, st.TopicID, st.IndexMsg, st.IndexFile}), nil
@@ -315,6 +316,9 @@ func validateIndex(d *indexDoc, l locData) (sum [32]byte, err error) {
 	if d.Version != 1 {
 		return sum, fmt.Errorf("unsupported version %d", d.Version)
 	}
+	if l.TopicID != 0 && d.TopicID != l.TopicID {
+		return sum, fmt.Errorf("index belongs to topic %d, not %d", d.TopicID, l.TopicID)
+	}
 	if d.ChatID != l.ChatID {
 		return sum, fmt.Errorf("index belongs to chat %d, not %d", d.ChatID, l.ChatID)
 	}
@@ -423,7 +427,10 @@ func (r *partReader) Read(p []byte) (int, error) {
 			if err != nil {
 				return 0, fmt.Errorf("part %d: %w", part.N, err)
 			}
-			r.cur, r.h, r.n = rc, sha256.New(), 0
+			r.cur, r.h, r.n = struct {
+				io.Reader
+				io.Closer
+			}{io.LimitReader(rc, part.Bytes+1), rc}, sha256.New(), 0
 		}
 		n, err := r.cur.Read(p)
 		_, _ = r.h.Write(p[:n])
