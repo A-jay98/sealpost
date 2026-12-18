@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://raw.githubusercontent.com/A-jay98/sealpost/main/docs/schemas/manifest.v1.schema.json",
+  "$id": "https://raw.githubusercontent.com/A-jay98/sealpost/master/docs/schemas/manifest.v1.schema.json",
   "title": "sealpost producer manifest (sealpost.json)",
   "type": "object",
   "additionalProperties": false,
