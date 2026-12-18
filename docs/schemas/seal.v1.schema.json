@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/A-jay98/sealpost/docs/schemas/seal.v1.schema.json",
+  "title": "sealpost seal manifest (sealpost/seal.json, last tar entry inside the sealed object)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "format", "job", "run", "sealed_at", "tool", "artifacts"],
+  "properties": {
+    "version": {"const": 1},
+    "format": {"const": "sealpost/v1"},
+    "job": {"type": "string"},
+    "run": {"type": "string"},
+    "sealed_at": {"type": "string", "format": "date-time"},
+    "tool": {"type": "string", "description": "sealpost version"},
+    "artifacts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "bytes", "sha256", "mode"],
+        "properties": {
+          "path": {"type": "string"},
+          "bytes": {"type": "integer", "minimum": 0},
+          "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+          "mode": {"type": "string", "pattern": "^0[0-7]{3}$"}
+        }
+      }
+    }
+  }
+}
