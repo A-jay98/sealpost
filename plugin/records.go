@@ -57,8 +57,8 @@ func Errorf(code, format string, args ...any) *RunError {
 	return &RunError{Code: code, Message: fmt.Sprintf(format, args...)}
 }
 
-// ErrDuplicate is returned by Source.Claim when another run with the same id
-// is already claimed.
+// ErrDuplicate may be returned by a Source.Claim that finds another run with
+// the same id; the core then rejects the new run.
 var ErrDuplicate = Errorf(CodeDuplicateRun, "a run with this id already exists")
 
 // RunRecord is sealpost's record of one run (state/<job>/runs/<run>.json). The

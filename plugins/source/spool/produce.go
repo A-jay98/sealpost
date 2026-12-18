@@ -105,6 +105,10 @@ func enforceModes(root string) error {
 		case fi.IsDir():
 			return os.Chmod(p, fi.Mode()&(fs.ModePerm|fs.ModeSetgid)|0o070)
 		case fi.Mode().IsRegular():
+			if linked(fi) {
+				rel, _ := filepath.Rel(root, p)
+				return fmt.Errorf("%q has several hard links", rel)
+			}
 			return os.Chmod(p, fi.Mode().Perm()|0o040)
 		}
 		rel, _ := filepath.Rel(root, p)

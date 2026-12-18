@@ -522,3 +522,41 @@ func stripLookahead(v any) {
 		}
 	}
 }
+
+func TestDuplicateInReadyDoesNotKillInFlightRun(t *testing.T) {
+	e := newEnv(t, `{"id":"m","fail_at_part":1,"fail_puts":1}`, retry3)
+	e.produce("r1", map[string]string{"a": "orig"})
+	if s := e.ship(); s.Retrying != 1 {
+		t.Fatalf("%+v", s)
+	}
+	e.produce("r1", map[string]string{"a": "imposter"})
+	e.now = e.now.Add(2 * time.Hour)
+	s := e.ship()
+	if s.Succeeded != 1 || s.Rejected != 1 {
+		t.Fatalf("%+v", s)
+	}
+	if got := e.unseal(e.record("r1")); got["a"] != "orig" {
+		t.Fatalf("%v", got)
+	}
+}
+
+func TestUnrenameableRunStaysPendingWithoutRecord(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses permission checks")
+	}
+	e := newEnv(t, memSink, retry3)
+	e.produce("r1", map[string]string{"a": "x"})
+	d := e.spool("ready", "r1")
+	os.Chmod(d, 0o500)
+	defer os.Chmod(d, 0o700)
+	if s := e.ship(); s.Failed != 1 {
+		t.Fatalf("%+v", s)
+	}
+	if r, _ := e.core.Store().Load("app", "r1"); r != nil {
+		t.Fatal("no record expected")
+	}
+	os.Chmod(d, 0o770)
+	if s := e.ship(); s.Succeeded != 1 {
+		t.Fatalf("after fixing permissions: %+v", s)
+	}
+}

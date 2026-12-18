@@ -53,8 +53,9 @@ type Source interface {
     Claimed(ctx context.Context) ([]RunRef, error)
     // Claim takes exclusive ownership of a run so a producer can no longer
     // modify it, and returns a handle to read it. Claiming an already claimed
-    // run reopens it. A *RunError means the run is unusable (it stays claimed
-    // and is released as failed); ErrDuplicate means the id is already claimed.
+    // run reopens it (a claimed run wins over a newcomer with the same id,
+    // which the core rejects). A *RunError means the run is unusable (it stays
+    // claimed and is released as failed).
     Claim(ctx context.Context, ref RunRef) (Run, error)
     // Release finishes a claimed run. On success the source may delete it;
     // on final failure it must keep it for inspection. Idempotent.
@@ -296,9 +297,9 @@ already has a record to `failed/` with `duplicate_run`. `produce` defaults to
   and keeps the last N).
 - **Pending** quarantines anything in `ready/` that is not a directory with a valid run id (moved to
   `failed/`), so `ready/` always drains. A run directory the shipper may not rename (not group
-  writable) cannot be moved: it is recorded as failed with `permissions`, an error is logged and the
-  directory stays in `ready/` until an operator fixes or removes it. It is tried once per
-  invocation, so there is no loop.
+  writable) cannot be moved: an error is logged, no record is written, it counts as a failure of the
+  invocation and the directory stays in `ready/` until an operator fixes or removes it. It is tried
+  once per invocation, so there is no loop. Files with several hard links are rejected (`source_invalid`).
 - **Reject** (duplicate ids): the run is renamed to `failed/<run>.rejected-<ns>`, without a record.
 - **Claimed** lists `work/`; a run there without a record (crash between claim and first save) gets a
   fresh record.

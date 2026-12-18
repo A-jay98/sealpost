@@ -169,20 +169,18 @@ func (s *Source) Claim(ctx context.Context, ref plugin.RunRef) (plugin.Run, erro
 		return nil, plugin.Errorf(plugin.CodeInternal, "bad run ref %v", ref)
 	}
 	ready, work := filepath.Join(s.Dir(Ready), ref.ID), filepath.Join(s.Dir(Work), ref.ID)
-	_, rerr := os.Lstat(ready)
-	_, werr := os.Lstat(work)
-	switch {
-	case rerr == nil && werr == nil:
-		return nil, plugin.ErrDuplicate
-	case rerr == nil:
+	// An already claimed run wins: this is how in-flight runs are reopened, even
+	// if a producer has meanwhile put a run with the same id into ready/ (the
+	// core rejects that one later, once it sees the existing record).
+	if _, err := os.Lstat(work); err != nil {
+		if _, rerr := os.Lstat(ready); rerr != nil {
+			return nil, plugin.Errorf(plugin.CodeSourceIO, "run %s not found", ref.ID)
+		}
 		if err := os.Rename(ready, work); err != nil {
 			// A run directory that is not group-writable cannot be moved
 			// (renaming a directory updates its ".."). It stays in ready/.
 			return nil, classify("claim", err)
 		}
-	case werr == nil:
-	default:
-		return nil, plugin.Errorf(plugin.CodeSourceIO, "run %s not found", ref.ID)
 	}
 	return scan(ref, work)
 }

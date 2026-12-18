@@ -104,6 +104,10 @@ func walkDir(d *os.File, prefix string, r *run) error {
 		case fi.IsDir():
 			err = walkDir(f, rel, r)
 		case fi.Mode().IsRegular():
+			if linked(fi) {
+				err = plugin.Errorf(plugin.CodeSourceInvalid, "%q has several hard links; they are not allowed", rel)
+				break
+			}
 			if aerr := unix.Faccessat(fd, "", unix.R_OK, unix.AT_EACCESS|unix.AT_EMPTY_PATH); aerr != nil && !errors.Is(aerr, unix.ENOSYS) && !errors.Is(aerr, unix.EINVAL) {
 				err = plugin.Errorf(plugin.CodePermissions, "%q is not readable by the shipper", rel)
 				break

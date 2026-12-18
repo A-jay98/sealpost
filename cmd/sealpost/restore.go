@@ -34,7 +34,7 @@ func (s *sinkFlags) register(fs *flag.FlagSet) {
 	fs.StringVar(&s.config, "config", os.Getenv("SEALPOST_CONFIG"), "config file to take the sink from (with --sink-name)")
 	fs.StringVar(&s.sinkName, "sink-name", "", "name of a sink in --config")
 	fs.StringVar(&s.sinkType, "sink", "", "sink type, built from --set settings (no config needed)")
-	fs.Var(&s.sets, "set", "sink setting key=value (repeatable; value is JSON if it parses, else a string)")
+	fs.Var(&s.sets, "set", "sink setting key=value (repeatable; a value that parses as non-string JSON such as 123 or true is typed, write \"123\" with quotes to force a string)")
 }
 
 // build instantiates the sink. The returned cleanup removes its temp state.
@@ -162,7 +162,11 @@ func cmdVerify(args []string, stdout, stderr io.Writer) error {
 	if want != nil && (want.SHA256 != sum || want.Bytes != n) {
 		return fmt.Errorf("sealed object does not match the run record: got %d bytes sha256 %s, record has %d bytes %s", n, sum, want.Bytes, want.SHA256)
 	}
-	fmt.Fprintf(stdout, "ok: %d bytes, sha256 %s\n", n, sum)
+	note := ""
+	if want == nil {
+		note = " (no run record given: only the sink's own integrity check applied)"
+	}
+	fmt.Fprintf(stdout, "ok: %d bytes, sha256 %s%s\n", n, sum, note)
 	return nil
 }
 

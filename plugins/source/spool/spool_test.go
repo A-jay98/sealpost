@@ -190,8 +190,13 @@ func TestDuplicateAndReject(t *testing.T) {
 		t.Fatal(err)
 	}
 	put(t, s, "r1", map[string]string{"f": "2"}) // same id arrives again
-	if _, err := s.Claim(ctx, ref); !errors.Is(err, plugin.ErrDuplicate) {
-		t.Fatalf("%v", err)
+	// the claimed run wins; the newcomer stays pending until rejected
+	run, err := s.Claim(ctx, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := walkAll(t, run); got["f"] != "1" {
+		t.Fatalf("reopened the wrong run: %v", got)
 	}
 	if err := s.Reject(ctx, ref, plugin.ErrDuplicate); err != nil {
 		t.Fatal(err)
@@ -201,6 +206,19 @@ func TestDuplicateAndReject(t *testing.T) {
 	}
 	if m, _ := filepath.Glob(filepath.Join(s.Dir(spool.Failed), "r1.rejected-*")); len(m) != 1 {
 		t.Fatal(m)
+	}
+}
+
+func TestHardLinksAreRejected(t *testing.T) {
+	s, root := newSource(t, `{}`)
+	outside := filepath.Join(root, "outside")
+	os.WriteFile(outside, []byte("x"), 0o640)
+	d := put(t, s, "r1", map[string]string{"a": "1"})
+	if err := os.Link(outside, filepath.Join(d, "l")); err != nil {
+		t.Skip(err)
+	}
+	if _, err := s.Claim(context.Background(), plugin.RunRef{Job: "app", ID: "r1"}); code(err) != plugin.CodeSourceInvalid {
+		t.Fatal(err)
 	}
 }
 

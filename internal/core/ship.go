@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 
 	"github.com/a-jay98/sealpost/internal/seal"
 	"github.com/a-jay98/sealpost/plugin"
@@ -124,6 +125,14 @@ func (c *Core) fresh(ctx context.Context, j *jobRT, ref plugin.RunRef, sum *Summ
 	if cerr != nil && !isRunError(cerr) {
 		return cerr
 	}
+	if cerr != nil && !errors.Is(cerr, plugin.ErrDuplicate) && !c.isClaimed(ctx, j, ref) {
+		// The source could not even take the run (for example a run directory
+		// it may not rename). Nothing was moved, so keep no record: the run
+		// stays pending and is tried again on the next invocation.
+		c.log.Error("cannot claim run", "job", j.name, "run", ref.ID, "err", cerr)
+		sum.Failed++
+		return nil
+	}
 	if errors.Is(cerr, plugin.ErrDuplicate) {
 		sum.Rejected++
 		if err := j.src.Reject(ctx, ref, plugin.ErrDuplicate); err != nil {
@@ -172,6 +181,11 @@ func (c *Core) resume(ctx context.Context, j *jobRT, ref plugin.RunRef, sum *Sum
 func (c *Core) newRecord(j *jobRT, ref plugin.RunRef) *plugin.RunRecord {
 	now := c.now().UTC()
 	return &plugin.RunRecord{Version: 1, Job: j.name, Run: ref.ID, State: plugin.StateClaimed, ClaimedAt: &now}
+}
+
+func (c *Core) isClaimed(ctx context.Context, j *jobRT, ref plugin.RunRef) bool {
+	refs, err := j.src.Claimed(ctx)
+	return err == nil && slices.Contains(refs, ref)
 }
 
 func isRunError(err error) bool {
