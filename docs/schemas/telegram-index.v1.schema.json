@@ -1,0 +1,116 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/A-jay98/sealpost/main/docs/schemas/telegram-index.v1.schema.json",
+  "title": "sealpost Telegram sink index document (<job>-<run>.index.json)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "job",
+    "run",
+    "chat_id",
+    "sealed",
+    "parts",
+    "topic_id"
+  ],
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "job": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,62}$"
+    },
+    "run": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+    },
+    "chat_id": {
+      "type": "integer"
+    },
+    "topic_id": {
+      "type": "integer"
+    },
+    "sealed": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "bytes",
+        "sha256"
+      ],
+      "properties": {
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "parts": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "n",
+          "bytes",
+          "sha256",
+          "message_id",
+          "file_id"
+        ],
+        "properties": {
+          "n": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "bytes": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 20000000
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "message_id": {
+            "type": "integer"
+          },
+          "file_id": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "locator_data": {
+      "description": "Locator.data for type \"telegram\" in run records.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "chat_id",
+        "topic_id",
+        "index_message_id",
+        "index_file_id"
+      ],
+      "properties": {
+        "chat_id": {
+          "type": "integer"
+        },
+        "topic_id": {
+          "type": "integer"
+        },
+        "index_message_id": {
+          "type": "integer"
+        },
+        "index_file_id": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}
