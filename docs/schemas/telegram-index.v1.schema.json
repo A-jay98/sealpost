@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://raw.githubusercontent.com/A-jay98/sealpost/main/docs/schemas/telegram-index.v1.schema.json",
+  "$id": "https://raw.githubusercontent.com/A-jay98/sealpost/master/docs/schemas/telegram-index.v1.schema.json",
   "title": "sealpost Telegram sink index document (<job>-<run>.index.json)",
   "type": "object",
   "additionalProperties": false,
