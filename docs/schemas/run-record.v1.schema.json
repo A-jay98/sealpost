@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://raw.githubusercontent.com/A-jay98/sealpost/master/docs/schemas/run-record.v1.schema.json",
+  "$id": "https://raw.githubusercontent.com/a-jay98/sealpost/master/docs/schemas/run-record.v1.schema.json",
   "title": "sealpost run record and status file",
   "description": "Run record (state/<job>/runs/<run>.json). Status files (spool/<job>/status/runs/<run>.json and status/latest.json) use the same schema, omit seal.recipients and add `final`.",
   "type": "object",

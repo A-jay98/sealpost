@@ -10,8 +10,10 @@ and posts the sealed result to a destination of your choice. The model is
 reporters are pluggable; sealing is not. Producers never see encryption keys or
 destination credentials.
 
-**Status: pre-alpha.** Only the project skeleton exists; there is no backup
-logic yet. See [docs/design.md](docs/design.md) for the v1 design.
+**Status: pre-alpha.** The core works end to end with the spool source, the
+`local` directory sink and the `status-file` reporter (`ship`, `produce`,
+`retry`, `restore`, `verify`). The Telegram sink and reporter, the NixOS module
+and `serve` are not built yet. See [docs/design.md](docs/design.md) for the v1 design.
 
 ## Development
 

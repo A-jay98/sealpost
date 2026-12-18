@@ -48,13 +48,24 @@ type Source interface {
     // Pending returns runs ready to ship, oldest first. Pull-style sources
     // (future: paths, command) may create a run here when invoked.
     Pending(ctx context.Context) ([]RunRef, error)
+    // Claimed returns runs that were claimed but never released (crash
+    // recovery, runs waiting for a retry), oldest first.
+    Claimed(ctx context.Context) ([]RunRef, error)
     // Claim takes exclusive ownership of a run so a producer can no longer
-    // modify it, and returns a handle to read it.
+    // modify it, and returns a handle to read it. Claiming an already claimed
+    // run reopens it (a claimed run wins over a newcomer with the same id,
+    // which the core rejects). A *RunError means the run is unusable (it stays
+    // claimed and is released as failed).
     Claim(ctx context.Context, ref RunRef) (Run, error)
     // Release finishes a claimed run. On success the source may delete it;
-    // on final failure it must keep it for inspection.
+    // on final failure it must keep it for inspection. Idempotent.
     Release(ctx context.Context, ref RunRef, outcome Outcome) error
+    // Reject moves an unclaimed run aside without reading it (duplicate id).
+    Reject(ctx context.Context, ref RunRef, why *RunError) error
 }
+
+// Optional: makes a finally failed run claimable again (`sealpost retry`).
+type Retrier interface { Retry(ctx context.Context, ref RunRef) error }
 
 type RunRef struct{ Job, ID string }
 
@@ -70,7 +81,9 @@ type Artifact struct {
     Size    int64
     Mode    fs.FileMode // permission bits only
     ModTime time.Time
-    Open    func() (io.ReadCloser, error)
+    // Open returns the content. The reader returns a *RunError{modified}
+    // instead of io.EOF if the file changed while it was read.
+    Open func() (io.ReadCloser, error)
 }
 
 // ---- Sink ----------------------------------------------------------------
@@ -147,10 +160,12 @@ type Controller interface {
 
 type Deps struct {
     Logger     *slog.Logger
-    Secrets    SecretResolver // ReadFile(setting string) ([]byte, error); see §6
+    Secrets    SecretResolver // ReadFile(setting string) ([]byte, error); a struct; see §6
     Clients    *ClientPool    // Get(key string, new func() (any, error)) (any, error):
                               // one shared client per key, e.g. "telegram:"+tokenFile
     State      string         // private, persistent state dir for this plugin instance
+    SpoolDir   string         // config spool_dir (spool source, status-file reporter)
+    Instance   string         // config "instance"
     Controller Controller     // read-only view of all jobs and run records
 }
 
@@ -160,7 +175,8 @@ func RegisterReporter(typ string, f func(name string, cfg json.RawMessage, d Dep
 ```
 
 Plugins register in `init()`. Unknown `type` or invalid settings fail config load, before any
-run is touched. Settings are decoded with `DisallowUnknownFields`.
+run is touched. Settings are decoded with `DisallowUnknownFields`. A job's source is instantiated once per job and
+receives the job name as its `name`.
 
 ## 3. Seal (core)
 
@@ -172,7 +188,9 @@ artifacts ─▶ archive/tar ─▶ klauspost/compress/zstd ─▶ filippo.io/ag
 
 - Tar layout (PAX format, deterministic order, uid/gid zeroed, names only):
   - `sealpost/manifest.json`: the producer manifest, if any.
-  - `data/<artifact path>`: artifacts, lexical order.
+  - `data/<artifact path>`: artifacts, lexical order. Only files are archived; empty directories are
+    not preserved. Restore creates parent directories (0755 before umask) and applies each file's
+    permission bits.
   - `sealpost/seal.json`: last entry; sealpost's own manifest with size and sha256 of every
     artifact (computed while streaming), job, run, tool version, `format: "sealpost/v1"`.
 - Only regular files and directories. Symlinks, devices, FIFOs and sockets are rejected (run fails).
@@ -181,9 +199,10 @@ artifacts ─▶ archive/tar ─▶ klauspost/compress/zstd ─▶ filippo.io/ag
 - Each artifact is hashed from the same read that feeds tar, so `seal.json` always matches the
   sealed bytes. After reading a file, its size and mtime are checked against the tar header; a
   change means the producer is still writing, and the run fails with `modified`.
-- zstd level configurable (default 3). age recipients: one or more `age1…` X25519 keys per job;
+- zstd level configurable (default 3, 1..22). age recipients: one or more `age1…` X25519 keys or
+  hybrid post-quantum `age1pq1…` keys per job;
   the shipping host never holds an identity.
-- The sealed stream goes to `state/<job>/staging/<run>.age` (0600). Staging trades disk space for:
+- The sealed stream goes to `<state_dir>/jobs/<job>/staging/<run>.age` (0600). Staging trades disk space for:
   retrying any byte range, several sinks per job, and resuming after a crash without re-sealing
   (age output is non-deterministic, so re-sealing would orphan earlier uploads). The staging file
   is deleted when the run succeeds or finally fails.
@@ -209,7 +228,7 @@ otherwise every regular file in the run is an artifact. `sealpost.json` itself i
 Paths in `artifacts` must be canonical: relative, `/`-separated, no empty, `.` or `..` segments,
 no backslash or NUL, no trailing `/`.
 
-### 4.2 Run record: `state/<job>/runs/<run>.json`
+### 4.2 Run record: `<state_dir>/jobs/<job>/runs/<run>.json`
 
 The source of truth for a run, written atomically (temp file + rename) at every state change.
 
@@ -261,6 +280,7 @@ Layout per job, `<spool>/<job>/`:
 | `work/` | `sealpost:sealpost` 0700 | shipper only |
 | `failed/` | `sealpost:sealpost` 0700 | shipper only |
 | `status/` | `sealpost:<job-group>` 2750 | shipper only; producers read |
+| `done/` | `sealpost:sealpost` 0700 | shipper only; the last `keep_succeeded` shipped runs (default 0: none) |
 
 The `sealpost` user is a member of every job group. Producer contract: write everything under
 `incoming/<run>/` with directories group `rwx` and files group `r` (umask `0007`; setgid dirs keep
@@ -273,10 +293,20 @@ already has a record to `failed/` with `duplicate_run`. `produce` defaults to
 - **Claim**: `rename ready/<run> → work/<run>`. From then on the producer cannot open the files by
   path (`work/` is 0700). A producer that still holds an open fd could change bytes; §3's size and
   mtime check catches that, and the per-artifact hashes guarantee the restore matches `seal.json`.
-- **Release(success)**: delete `work/<run>` (option `keep_succeeded: N` keeps the last N).
+- **Release(success)**: delete `work/<run>` (source setting `keep_succeeded: N` moves it to `done/`
+  and keeps the last N).
+- **Pending** quarantines anything in `ready/` that is not a directory with a valid run id (moved to
+  `failed/`), so `ready/` always drains. A run directory the shipper may not rename (not group
+  writable) cannot be moved: an error is logged, no record is written, it counts as a failure of the
+  invocation and the directory stays in `ready/` until an operator fixes or removes it. It is tried
+  once per invocation, so there is no loop. Files with several hard links are rejected (`source_invalid`).
+- **Reject** (duplicate ids): the run is renamed to `failed/<run>.rejected-<ns>`, without a record.
+- **Claimed** lists `work/`; a run there without a record (crash between claim and first save) gets a
+  fresh record.
 - **Release(final failure)**: move to `failed/<run>`; an operator retries with
-  `sealpost retry <job> <run>` or deletes it.
-- **Locking**: `flock` on `state/<job>/lock` per job. A second shipper waits for the lock (bounded,
+  `sealpost retry <job> <run>` (resets attempts and sink results, moves the run back to `work/` and
+  ships it right away unless `--no-ship`) or deletes it.
+- **Locking**: `flock` on `<state_dir>/jobs/<job>/lock` per job. A second shipper waits for the lock (bounded,
   default 30 min) rather than exiting, so `ready/` is always drained when a ship exits.
 - **Draining**: a ship invocation never leaves a run in `ready/`: invalid runs go to `failed/`, so the
   `DirectoryNotEmpty` path unit cannot loop.
@@ -343,7 +373,10 @@ reporter).
 
 Idempotency: `(job, run)` is the key everywhere. A succeeded run id is never shipped again. Sink
 checkpoints make a resumed `Put` skip finished parts. Exit code: 0 if every run handled this
-invocation succeeded or was scheduled for retry, 1 on final failures or config errors.
+invocation succeeded or was scheduled for retry, 1 on final failures, rejected runs or config errors.
+Deterministic failures (`source_invalid`, `permissions`, `duplicate_run`, `too_large`) fail finally
+at once; the others are retried up to `max_attempts` (flat `backoff`, default 1 h). A shipper that is
+interrupted by a signal records the run as due again without counting an attempt.
 
 ## 8. Telegram plugins
 

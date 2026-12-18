@@ -18,9 +18,12 @@ type command struct {
 }
 
 var commands = []command{
-	{"ship", "seal pending artifacts and post them to the configured sinks", stub("ship")},
-	{"restore", "fetch, decrypt and unpack a sealed run", stub("restore")},
-	{"bot", "run the interactive status/control listener", stub("bot")},
+	{"ship", "seal pending runs and post them to the configured sinks", cmdShip},
+	{"produce", "run a command that writes a run into a job's spool", cmdProduce},
+	{"retry", "give a finally failed run another round of attempts", cmdRetry},
+	{"restore", "fetch, decrypt and unpack a sealed run", cmdRestore},
+	{"verify", "fetch a sealed run and check its hashes (no key needed)", cmdVerify},
+	{"serve", "run the interactive status/control listener", stub("serve")},
 }
 
 func stub(name string) func([]string, io.Writer, io.Writer) error {
@@ -60,6 +63,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 			if errors.Is(err, errUsage) {
 				return 2
 			}
+			if errors.Is(err, flag.ErrHelp) {
+				return 0
+			}
 			fmt.Fprintln(stderr, "sealpost:", err)
 			return 1
 		}
@@ -70,4 +76,6 @@ func run(args []string, stdout, stderr io.Writer) int {
 	return 2
 }
 
-func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
+func main() {
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+}

@@ -14,7 +14,7 @@
           pname = "sealpost";
           version = "0.0.0-pre";
           src = ./.;
-          vendorHash = null;
+          vendorHash = "sha256-5YhQl/wmRvL4lJ9Ar1DWVzHraIURdP+5OzFPRKvrLPo=";
           subPackages = [ "cmd/sealpost" ];
           meta = {
             description = "Seal artifacts and post them anywhere";
@@ -24,6 +24,7 @@
         };
         default = sealpost;
       });
+
 
       nixosModules.default = import ./nix/module.nix self;
 
@@ -35,16 +36,18 @@
 
       checks = forAll (pkgs: {
         package = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
-        lint = pkgs.stdenv.mkDerivation {
-          name = "sealpost-lint";
-          src = ./.;
-          nativeBuildInputs = with pkgs; [ go golangci-lint ];
+        lint = self.packages.${pkgs.stdenv.hostPlatform.system}.default.overrideAttrs (old: {
+          pname = "sealpost-lint";
+          nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.golangci-lint ];
+          doCheck = false;
           buildPhase = ''
-            export HOME=$TMPDIR GOCACHE=$TMPDIR/go-cache GOFLAGS=-mod=mod
+            runHook preBuild
+            export HOME=$TMPDIR GOCACHE=$TMPDIR/go-cache GOLANGCI_LINT_CACHE=$TMPDIR/lint-cache
             golangci-lint run ./...
+            runHook postBuild
           '';
           installPhase = "touch $out";
-        };
+        });
       });
     };
 }
