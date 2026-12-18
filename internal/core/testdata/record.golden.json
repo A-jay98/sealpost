@@ -1,0 +1,37 @@
+{
+  "version": 1,
+  "job": "app",
+  "run": "r1",
+  "state": "succeeded",
+  "attempts": 0,
+  "next_attempt_at": null,
+  "claimed_at": "<time>",
+  "finished_at": "<time>",
+  "error": null,
+  "plain": {
+    "artifacts": 2,
+    "bytes": 3
+  },
+  "seal": {
+    "format": "sealpost/v1",
+    "bytes": <n>,
+    "sha256": "<sha256>",
+    "recipients": [
+      "<recipient>"
+    ]
+  },
+  "sinks": [
+    {
+      "name": "mem",
+      "state": "succeeded",
+      "required": true,
+      "locator": {
+        "type": "memory",
+        "data": {
+          "key": "app/r1"
+        }
+      },
+      "error": null
+    }
+  ]
+}

@@ -7,3 +7,21 @@ linters:
         - fmt.Fprint
         - fmt.Fprintf
         - fmt.Fprintln
+        - io.WriteString
+        - os.Remove
+        - os.RemoveAll
+        - golang.org/x/sys/unix.Close
+        - (io.Closer).Close
+        - (io.ReadCloser).Close
+        - (*os.File).Close
+        - (*os.Root).Close
+        - (*github.com/klauspost/compress/zstd.Encoder).Close
+  exclusions:
+    rules:
+      # Test helpers set up fixtures; a failure shows up in the assertions.
+      - path: _test\.go
+        linters: [errcheck]
+      # age's X25519 recipients remain the default `age1...` key format.
+      # Hybrid post-quantum recipients (`age1pq1...`) are supported too.
+      - text: "X25519"
+        linters: [staticcheck]
