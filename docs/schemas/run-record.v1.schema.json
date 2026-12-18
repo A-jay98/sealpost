@@ -1,63 +1,167 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/A-jay98/sealpost/docs/schemas/run-record.v1.schema.json",
+  "$id": "https://raw.githubusercontent.com/A-jay98/sealpost/main/docs/schemas/run-record.v1.schema.json",
   "title": "sealpost run record and status file",
-  "description": "Run record (state/<job>/runs/<run>.json). The status file (spool/<job>/status/<run>.json) uses the same schema, omits seal.recipients and adds `final`.",
+  "description": "Run record (state/<job>/runs/<run>.json). Status files (spool/<job>/status/runs/<run>.json and status/latest.json) use the same schema, omit seal.recipients and add `final`.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["version", "job", "run", "state", "attempts"],
+  "required": [
+    "version",
+    "job",
+    "run",
+    "state",
+    "attempts"
+  ],
   "$defs": {
-    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-    "time": {"type": ["string", "null"], "format": "date-time"},
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "time": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "date-time"
+    },
     "error": {
-      "type": ["object", "null"],
+      "type": [
+        "object",
+        "null"
+      ],
       "additionalProperties": false,
-      "required": ["code", "message"],
+      "required": [
+        "code",
+        "message"
+      ],
       "properties": {
-        "code": {"enum": ["source_invalid", "source_io", "seal", "sink_put", "too_large", "internal"]},
-        "message": {"type": "string"},
-        "sink": {"type": "string"}
+        "code": {
+          "enum": [
+            "source_invalid",
+            "permissions",
+            "modified",
+            "duplicate_run",
+            "too_large",
+            "source_io",
+            "seal",
+            "sink_put",
+            "internal"
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "sink": {
+          "type": "string"
+        }
       }
     },
     "locator": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["type", "data"],
+      "required": [
+        "type",
+        "data"
+      ],
       "properties": {
-        "type": {"type": "string", "pattern": "^[a-z0-9-]+$"},
-        "data": {"type": "object"}
+        "type": {
+          "type": "string",
+          "pattern": "^[a-z0-9-]+$"
+        },
+        "data": {
+          "type": "object"
+        }
       }
     }
   },
   "properties": {
-    "version": {"const": 1},
-    "job": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,62}$"},
-    "run": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
-    "state": {"enum": ["claimed", "sealing", "uploading", "succeeded", "retrying", "failed"]},
-    "final": {"type": "boolean"},
-    "attempts": {"type": "integer", "minimum": 0},
-    "next_attempt_at": {"$ref": "#/$defs/time"},
-    "claimed_at": {"$ref": "#/$defs/time"},
-    "finished_at": {"$ref": "#/$defs/time"},
-    "error": {"$ref": "#/$defs/error"},
+    "version": {
+      "const": 1
+    },
+    "job": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,62}$"
+    },
+    "run": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+    },
+    "state": {
+      "enum": [
+        "claimed",
+        "sealing",
+        "uploading",
+        "succeeded",
+        "retrying",
+        "failed"
+      ]
+    },
+    "final": {
+      "type": "boolean"
+    },
+    "attempts": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "next_attempt_at": {
+      "$ref": "#/$defs/time"
+    },
+    "claimed_at": {
+      "$ref": "#/$defs/time"
+    },
+    "finished_at": {
+      "$ref": "#/$defs/time"
+    },
+    "error": {
+      "$ref": "#/$defs/error"
+    },
     "plain": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["artifacts", "bytes"],
+      "required": [
+        "artifacts",
+        "bytes"
+      ],
       "properties": {
-        "artifacts": {"type": "integer", "minimum": 0},
-        "bytes": {"type": "integer", "minimum": 0}
+        "artifacts": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        }
       }
     },
     "seal": {
-      "type": ["object", "null"],
+      "type": [
+        "object",
+        "null"
+      ],
       "additionalProperties": false,
-      "required": ["format", "bytes", "sha256"],
+      "required": [
+        "format",
+        "bytes",
+        "sha256"
+      ],
       "properties": {
-        "format": {"const": "sealpost/v1"},
-        "bytes": {"type": "integer", "minimum": 0},
-        "sha256": {"$ref": "#/$defs/sha256"},
-        "recipients": {"type": "array", "items": {"type": "string", "pattern": "^age1[0-9a-z]+$"}}
+        "format": {
+          "const": "sealpost/v1"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "recipients": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^age1[0-9a-z]+$"
+          }
+        }
       }
     },
     "sinks": {
@@ -65,13 +169,39 @@
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["name", "state", "required"],
+        "required": [
+          "name",
+          "state",
+          "required"
+        ],
         "properties": {
-          "name": {"type": "string"},
-          "state": {"enum": ["pending", "uploading", "succeeded", "failed"]},
-          "required": {"type": "boolean"},
-          "locator": {"oneOf": [{"$ref": "#/$defs/locator"}, {"type": "null"}]},
-          "error": {"$ref": "#/$defs/error"}
+          "name": {
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "pending",
+              "uploading",
+              "succeeded",
+              "failed"
+            ]
+          },
+          "required": {
+            "type": "boolean"
+          },
+          "locator": {
+            "oneOf": [
+              {
+                "$ref": "#/$defs/locator"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "$ref": "#/$defs/error"
+          }
         }
       }
     }
