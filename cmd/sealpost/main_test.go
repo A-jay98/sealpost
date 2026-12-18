@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"filippo.io/age"
+
+	"github.com/a-jay98/sealpost/internal/telegramtest"
 )
 
 func TestRun(t *testing.T) {
@@ -118,5 +120,50 @@ func TestProduceFailureAndUnknownJob(t *testing.T) {
 	}
 	if m, _ := os.ReadDir(filepath.Join(dir, "p", "app", "ready")); len(m) != 0 {
 		t.Error("failed produce must not commit")
+	}
+}
+
+// TestTelegramEndToEnd ships through a fake Bot API and restores with a sink
+// built from flags only, from a run record and from a message link.
+func TestTelegramEndToEnd(t *testing.T) {
+	fake := telegramtest.New()
+	defer fake.Close()
+	dir := t.TempDir()
+	id, _ := age.GenerateX25519Identity()
+	idFile := filepath.Join(dir, "key.txt")
+	os.WriteFile(idFile, []byte(id.String()+"\n"), 0o600)
+	tok := filepath.Join(dir, "token")
+	os.WriteFile(tok, []byte("42:abc\n"), 0o600)
+	cfg := filepath.Join(dir, "config.json")
+	os.WriteFile(cfg, []byte(fmt.Sprintf(`{"version":1,"state_dir":"%[1]s/state","spool_dir":"%[1]s/spool",
+	  "sinks":{"tg":{"type":"telegram","settings":{"bot_token_file":%[3]q,"chat_id":-1001234567890,"api_url":%[4]q,"part_bytes":400}}},
+	  "jobs":{"app":{"recipients":["%[2]s"],"sinks":["tg"]}}}`, dir, id.Recipient(), tok, fake.URL())), 0o600)
+
+	payload := strings.Repeat("0123456789abcdef", 200)
+	if c, o := sp(t, "produce", "--config", cfg, "--run", "r1", "app", "--", "sh", "-c", fmt.Sprintf(`printf %%s %q > "$SEALPOST_OUT/big"`, payload)); c != 0 {
+		t.Fatal(o)
+	}
+	if c, o := sp(t, "ship", "--config", cfg, "--job", "app"); c != 0 || !strings.Contains(o, "shipped 1") {
+		t.Fatal(c, o)
+	}
+	live := fake.Live()
+	if len(live) < 2 {
+		t.Fatalf("expected parts and an index, got %d messages", len(live))
+	}
+	idx := live[len(live)-1]
+	sink := []string{"--sink", "telegram", "--set", "bot_token_file=" + tok, "--set", "api_url=" + fake.URL()}
+	rec := filepath.Join(dir, "state", "jobs", "app", "runs", "r1.json")
+	link := fmt.Sprintf("https://t.me/c/1234567890/%d/%d", idx.ThreadID, idx.ID)
+	for i, from := range []string{rec, link} {
+		if c, o := sp(t, append([]string{"verify", "--from", from}, sink...)...); c != 0 || !strings.Contains(o, "ok:") {
+			t.Fatalf("verify %s: %d %s", from, c, o)
+		}
+		out := filepath.Join(dir, fmt.Sprintf("restored%d", i))
+		if c, o := sp(t, append([]string{"restore", "--from", from, "--identity", idFile, "--out", out}, sink...)...); c != 0 {
+			t.Fatalf("restore %s: %d %s", from, c, o)
+		}
+		if b, _ := os.ReadFile(filepath.Join(out, "big")); string(b) != payload {
+			t.Errorf("restored content differs (%d bytes)", len(b))
+		}
 	}
 }
