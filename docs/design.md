@@ -82,6 +82,8 @@ type Sink interface {
     // Open fetches a sealed object back as one verified stream.
     Open(ctx context.Context, loc Locator) (io.ReadCloser, error)
 }
+// Any plugin may also implement io.Closer; core closes plugins on exit
+// (flushes batched reporters, closes clients).
 
 type Object struct {
     Job, Run   string
@@ -109,6 +111,8 @@ type RefParser interface { // restore: turn a human ref (URL, key) into a Locato
 type Lister interface {    // restore: discover runs (e.g. S3 prefix listing)
     List(ctx context.Context, job string) ([]Locator, error)
 }
+// Reserved for retention (not v1): Deleter { Delete(ctx, Locator) error }.
+// Retention policy will be new core code; existing plugins stay unchanged.
 
 // ---- Reporter ------------------------------------------------------------
 
@@ -118,8 +122,9 @@ type Reporter interface {
 }
 
 type Event struct {
-    Kind   EventKind   // run.claimed | run.sealed | run.succeeded | run.failed | inventory
-    Time   time.Time
+    Kind     EventKind   // run.claimed | run.sealed | run.succeeded | run.failed | inventory
+    Instance string      // config "instance" (default: hostname), for multi-host reporters
+    Time     time.Time
     Job    string
     Record *RunRecord  // nil for inventory
     Final  bool        // run.failed: no more automatic retries
@@ -141,10 +146,12 @@ type Controller interface {
 // ---- Registry ------------------------------------------------------------
 
 type Deps struct {
-    Logger  *slog.Logger
-    Secrets SecretResolver // resolves *_file settings, see §6
-    Clients *ClientPool    // shared clients, e.g. one Telegram bot per token
-    State   string         // private state dir for this instance
+    Logger     *slog.Logger
+    Secrets    SecretResolver // ReadFile(setting string) ([]byte, error); see §6
+    Clients    *ClientPool    // Get(key string, new func() (any, error)) (any, error):
+                              // one shared client per key, e.g. "telegram:"+tokenFile
+    State      string         // private, persistent state dir for this plugin instance
+    Controller Controller     // read-only view of all jobs and run records
 }
 
 func RegisterSource(typ string, f func(name string, cfg json.RawMessage, d Deps) (Source, error))
@@ -168,11 +175,15 @@ artifacts ─▶ archive/tar ─▶ klauspost/compress/zstd ─▶ filippo.io/ag
   - `data/<artifact path>`: artifacts, lexical order.
   - `sealpost/seal.json`: last entry; sealpost's own manifest with size and sha256 of every
     artifact (computed while streaming), job, run, tool version, `format: "sealpost/v1"`.
-- Only regular files and directories. Symlinks, devices, FIFOs and sockets are rejected (run fails),
-  opened with `O_NOFOLLOW` beneath the run dir (`openat2` `RESOLVE_BENEATH` where available).
+- Only regular files and directories. Symlinks, devices, FIFOs and sockets are rejected (run fails).
+  The run dir is opened with `O_DIRECTORY|O_NOFOLLOW`; everything below it with `O_NOFOLLOW`
+  relative to that fd (`openat2` `RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS` where available).
+- Each artifact is hashed from the same read that feeds tar, so `seal.json` always matches the
+  sealed bytes. After reading a file, its size and mtime are checked against the tar header; a
+  change means the producer is still writing, and the run fails with `modified`.
 - zstd level configurable (default 3). age recipients: one or more `age1…` X25519 keys per job;
   the shipping host never holds an identity.
-- The sealed stream goes to `state/<job>/<run>/sealed.age` (0600). Staging trades disk space for:
+- The sealed stream goes to `state/<job>/staging/<run>.age` (0600). Staging trades disk space for:
   retrying any byte range, several sinks per job, and resuming after a crash without re-sealing
   (age output is non-deterministic, so re-sealing would orphan earlier uploads). The staging file
   is deleted when the run succeeds or finally fails.
@@ -194,6 +205,9 @@ artifacts ─▶ archive/tar ─▶ klauspost/compress/zstd ─▶ filippo.io/ag
 
 If `artifacts` is present the run must contain exactly that set and any given `sha256` must match;
 otherwise every regular file in the run is an artifact. `sealpost.json` itself is not an artifact.
+
+Paths in `artifacts` must be canonical: relative, `/`-separated, no empty, `.` or `..` segments,
+no backslash or NUL, no trailing `/`.
 
 ### 4.2 Run record: `state/<job>/runs/<run>.json`
 
@@ -224,9 +238,10 @@ The source of truth for a run, written atomically (temp file + rename) at every 
 ```
 
 `state`: `claimed → sealing → uploading → succeeded | retrying | failed`. `error` is
-`{"code": "sink_put", "message": "…", "sink": "offsite"}`; codes are a closed, documented set.
+`{"code": "sink_put", "message": "…", "sink": "offsite"}`; codes are a closed set: `source_invalid`,
+`permissions`, `modified`, `duplicate_run`, `too_large`, `source_io`, `seal`, `sink_put`, `internal`.
 
-### 4.3 Status file (for producers): `spool/<job>/status/<run>.json` and `latest.json`
+### 4.3 Status file (for producers): `spool/<job>/status/runs/<run>.json` and `status/latest.json`
 
 Written by the `status-file` reporter. Same schema as the run record minus `recipients`, plus
 `"final": true|false`. Producers read it to show "last backup ok/failed" without any credentials.
@@ -241,22 +256,30 @@ Layout per job, `<spool>/<job>/`:
 
 | Dir | Owner:group, mode | Who writes |
 |---|---|---|
-| `incoming/` | `sealpost:<job-group>` 2770 + default ACL `u:sealpost:rwx` | producer creates `incoming/<run>/` |
-| `ready/` | `sealpost:<job-group>` 2770 + default ACL | producer renames `incoming/<run>` → `ready/<run>` (atomic, same fs) |
+| `incoming/` | `sealpost:<job-group>` 2770 | producer creates `incoming/<run>/` |
+| `ready/` | `sealpost:<job-group>` 2770 | producer renames `incoming/<run>` → `ready/<run>` (atomic, same fs) |
 | `work/` | `sealpost:sealpost` 0700 | shipper only |
 | `failed/` | `sealpost:sealpost` 0700 | shipper only |
 | `status/` | `sealpost:<job-group>` 2750 | shipper only; producers read |
 
-Producer contract: write everything under `incoming/<run>/`, make files readable by the job group,
-then `rename` into `ready/`. A run id that already exists (in any dir or in run records) is
-rejected. The default ACLs mean shipper access does not depend on the producer's umask.
+The `sealpost` user is a member of every job group. Producer contract: write everything under
+`incoming/<run>/` with directories group `rwx` and files group `r` (umask `0007`; setgid dirs keep
+the job group), close all files, then `rename` into `ready/`. `sealpost produce` enforces the modes
+itself before committing. On claim the shipper checks access; a run it cannot fully read and
+delete fails with `permissions`. Run ids are unique per job: the shipper moves a run whose id
+already has a record to `failed/` with `duplicate_run`. `produce` defaults to
+`<UTC timestamp>-<4 random hex>` ids; producers can check `status/runs/` for ids already used.
 
-- **Claim**: `rename ready/<run> → work/<run>`. From then on the producer cannot reach the files
-  (`work/` is 0700), so the bytes sealed are the bytes that will be restored.
+- **Claim**: `rename ready/<run> → work/<run>`. From then on the producer cannot open the files by
+  path (`work/` is 0700). A producer that still holds an open fd could change bytes; §3's size and
+  mtime check catches that, and the per-artifact hashes guarantee the restore matches `seal.json`.
 - **Release(success)**: delete `work/<run>` (option `keep_succeeded: N` keeps the last N).
 - **Release(final failure)**: move to `failed/<run>`; an operator retries with
   `sealpost retry <job> <run>` or deletes it.
-- **Locking**: `flock` on `state/<job>/lock` per job; a second shipper for the same job exits 0.
+- **Locking**: `flock` on `state/<job>/lock` per job. A second shipper waits for the lock (bounded,
+  default 30 min) rather than exiting, so `ready/` is always drained when a ship exits.
+- **Draining**: a ship invocation never leaves a run in `ready/`: invalid runs go to `failed/`, so the
+  `DirectoryNotEmpty` path unit cannot loop.
 - A helper, `sealpost produce <job> [--run ID] -- <cmd…>`, runs `cmd` with `$SEALPOST_OUT` set to a
   fresh `incoming/<run>/`, commits it on exit 0 and deletes it otherwise. Producers that are not
   shell commands (an app's own "Back up now") implement the two-step contract directly.
@@ -264,11 +287,13 @@ rejected. The default ACLs mean shipper access does not depend on the producer's
 ## 6. Configuration
 
 One JSON file (the NixOS module generates it). Secrets never appear in it: any setting ending in
-`_file` names a file to read, and `${CREDENTIALS_DIRECTORY}` is expanded so systemd credentials work.
+`_file` names a file to read, and `${CREDENTIALS_DIRECTORY}` is expanded so systemd credentials work. A bare name with no `/` is
+resolved inside `$CREDENTIALS_DIRECTORY`.
 
 ```json
 {
   "version": 1,
+  "instance": "backup-host-1",
   "state_dir": "/var/lib/sealpost/state",
   "spool_dir": "/var/lib/sealpost/spool",
   "sinks": {
@@ -287,6 +312,7 @@ One JSON file (the NixOS module generates it). Secrets never appear in it: any s
       "source": {"type": "spool", "settings": {}},
       "recipients": ["age1…"],
       "sinks": ["offsite"],
+      "optional_sinks": [],
       "reporters": ["status", "chat"],
       "zstd_level": 3,
       "retry": {"max_attempts": 5, "backoff": "1h"}
@@ -295,7 +321,8 @@ One JSON file (the NixOS module generates it). Secrets never appear in it: any s
 }
 ```
 
-Instances are named and shared across jobs. Plugins that talk to the same service with the same
+A run succeeds when every sink in `sinks` succeeded; failures in `optional_sinks` are recorded
+but do not fail the run. Instances are named and shared across jobs. Plugins that talk to the same service with the same
 credential share one client through `Deps.Clients` (one Telegram bot client serves the sink and the
 reporter).
 
@@ -304,7 +331,8 @@ reporter).
 `sealpost ship --job J` (or `--all`):
 
 1. Lock job. Emit `inventory` once per invocation.
-2. Resume runs in `work/` whose record is `retrying` and due, then claim `ready/` runs, oldest first.
+2. Resume runs in `work/` whose record is non-terminal: `retrying` and due, or `claimed`, `sealing`
+   or `uploading` (left by a crash; this counts as an attempt). Then claim `ready/` runs, oldest first.
 3. Seal to staging (skipped if a staged file with the recorded sha256 exists). Emit `run.sealed`.
 4. For each sink not yet `succeeded`: `Put` with its checkpoint. Sinks retry transient errors
    internally (backoff, honour rate-limit hints); `Put` returns only on success or a permanent /
@@ -333,23 +361,28 @@ Both use one bot client per token, with 429 `retry_after` handling and a configu
   (`<job>-<run>.part0001of0003`, silent). The checkpoint stores `message_id`, `file_id`, size and
   sha256 per part.
 - Index: after all parts, one `sendDocument` of `<job>-<run>.index.json` with a caption carrying
-  the `Summary`. Index content: `{version, job, run, sealed: {bytes, sha256}, parts: [{n, bytes,
-  sha256, message_id, file_id}], chat_id, topic_id}`.
+  the `Summary`. Content per `docs/schemas/telegram-index.v1.schema.json`: job, run, chat, topic,
+  sealed size and sha256, and for every part its size, sha256, `message_id` and `file_id`.
 - Locator data: `{chat_id, topic_id, index_message_id, index_file_id}`.
-- Open: get the index (by `index_file_id`, or if that is unusable by forwarding `index_message_id`
-  to recover a fresh `file_id`), then download each part via `getFile`, verify its sha256, and
-  stream the concatenation; the total sha256 is checked at EOF.
-- RefParser: accepts `https://t.me/c/<chat>/<topic>/<msg>` links to the index message. Bots cannot
-  read history or fetch a message by id; `forwardMessage` returns the full `Message` (with
-  `document.file_id`), so the restore tool forwards the index message into the same chat, reads the
-  file id, and deletes the forwarded copy. This also works with a different bot that is a member,
-  because `file_id`s are per bot. To be confirmed against the live API in M3.
+- Open: fetch the index by `index_file_id`, then each part by its `file_id` via `getFile`, verify
+  each part's sha256, and stream the concatenation; the total sha256 is checked at EOF.
+- `file_id`s only work for the bot that received them. Bots cannot read history or fetch a message
+  by id, but `forwardMessage` returns the full `Message` including `document.file_id`. So when a
+  `file_id` is rejected (another bot, or only a message link is known), Open forwards that message
+  (index, then each part by the `message_id` in the index) into the same chat's General topic,
+  takes the fresh `file_id`, and deletes the copy. This needs the bot to be an admin of the group
+  and the group's "restrict saving content" setting off. To be checked against the live API before
+  release.
+- RefParser: accepts links to the index message, `https://t.me/c/<id>/<topic>/<msg>` or
+  `https://t.me/c/<id>/<msg>`; the Bot API chat id is `-100<id>`.
 - Not in v1: deleting old messages (bots can only delete messages younger than 48 h).
 
 ### 8.2 `telegram` reporter
 
-- A `Status` topic with one pinned message per sealpost instance, edited after every event: one line
-  per job with last result, age and size.
+- A `Status` topic with one pinned message per sealpost `instance`, edited after every event: one
+  line per job with last result, age and size, rendered from `Deps.Controller` (all jobs), not from
+  the single event. Concurrent ship processes serialise on a `flock` in the reporter's state dir,
+  where the topic and pinned message ids are stored.
 - Optional per-run notices in the job's topic (off by default; the index message already shows
   success). Final failures are always posted, with notification.
 - Controls (in `sealpost serve`): long-polls `getUpdates`; `/status [job]`, `/jobs`. Commands are
@@ -363,9 +396,11 @@ sealpost restore --from <ref|record.json> --identity <age-key-file> --out <dir> 
 sealpost verify  --from <ref|record.json> [sink flags]      # fetch + hash check, no key needed
 ```
 
-- Works without the shipping host or its config: the sink is built from flags
-  (`--sink telegram --telegram-token-file F`); `--from` is a sink ref (Telegram message link) or a
-  run record / status file, which already contains the locator.
+- Works without the shipping host: the sink is built generically from `--sink <type>` plus
+  `--set key=value` settings (the same keys as in config, so `--set bot_token_file=./token`), or
+  from `--config <file> --sink-name <name>`. No plugin-specific flags, so new sinks need no CLI
+  changes. `--from` is a sink ref (e.g. a Telegram message link) or a run record / status file,
+  which already contains the locator.
 - Flow: `Sink.Open` (per-part and total sha256 verified) → age decrypt (authenticated, detects
   truncation) → zstd → tar extract into `<out>.partial/` → verify every artifact against
   `sealpost/seal.json` → rename to `<out>`. Any mismatch deletes the partial output and exits non-zero.
@@ -377,7 +412,8 @@ sealpost verify  --from <ref|record.json> [sink flags]      # fetch + hash check
 services.sealpost = {
   enable = true;
   package = pkgs.sealpost;              # default: the flake's package
-  stateDir = "/var/lib/sealpost";       # spool/ and state/ live here
+  instance = config.networking.hostName;
+  dataDir = "/var/lib/sealpost";        # holds spool/ and state/
   recipients = [ "age1…" ];             # default for all jobs
   credentials = { telegram-token = "/run/secrets/telegram-token"; };  # LoadCredential
   sinks.offsite = { type = "telegram"; settings = { chat_id = -100…; bot_token_file = "telegram-token"; }; };
@@ -389,7 +425,7 @@ services.sealpost = {
     group = "sealpost-example";         # created unless it already exists
     producers = [ "example" ];          # users added to the group
     recipients = null;                  # null → top-level recipients
-    sinks = [ "offsite" ]; reporters = [ "status" "chat" ];
+    sinks = [ "offsite" ]; optionalSinks = [ ]; reporters = [ "status" "chat" ];
     source = { type = "spool"; settings = { }; };
     dump = {                            # optional, null by default
       command = "example-app export --out \"$SEALPOST_OUT\"";
@@ -408,18 +444,19 @@ Generated units:
 | Unit | Purpose |
 |---|---|
 | `sealpost-ship@<job>.path` | `DirectoryNotEmpty=<spool>/<job>/ready` → starts the service |
-| `sealpost-ship@<job>.service` | oneshot `sealpost ship --job <job>`; the only units with network and credentials |
+| `sealpost-ship@<job>.service` | oneshot `sealpost ship --job <job>` |
 | `sealpost-retry.timer/.service` | `sealpost ship --all` on `retryInterval` (due retries) |
 | `sealpost-dump-<job>.timer/.service` | if `dump` set: `sealpost produce <job> -- <command>` as `dump.user` |
 | `sealpost-serve.service` | if any reporter offers controls: `sealpost serve` |
-| `systemd-tmpfiles` rules | spool dirs, modes and default ACLs from §5 |
+| `systemd-tmpfiles` rules | spool dirs and modes from §5; the `sealpost` user joins every job group |
 
-Hardening for ship/serve: static `sealpost` user, `ProtectSystem=strict`,
-`ReadWritePaths=<stateDir>`, `PrivateTmp`, `PrivateDevices`, `NoNewPrivileges`,
+Only the ship, retry and serve units get network and credentials; all three share this hardening:
+static `sealpost` user, `ProtectSystem=strict`,
+`ReadWritePaths=<dataDir>`, `PrivateTmp`, `PrivateDevices`, `NoNewPrivileges`,
 `CapabilityBoundingSet=` (empty), `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`,
 `SystemCallFilter=@system-service`, `MemoryDenyWriteExecute`, `ProtectHome`, `UMask=0077`,
 `LoadCredential=` for secrets. Dump units get no credentials and `ReadWritePaths` only on
-their job's `incoming/`.
+their job's `incoming/` and `ready/`, with `UMask=0007`.
 
 ## 11. Threat model
 
@@ -435,6 +472,6 @@ their job's `incoming/`.
 
 ## 12. Out of scope for v1
 
-Retention and deletion of old remote objects, incremental or deduplicated backups, signing,
-`RunNow` control, pull-style sources, S3 sink, Prometheus/webhook reporters (interfaces allow
-all of these without core changes).
+Retention and deletion of old remote objects (needs the reserved `Deleter` capability and a core
+policy), incremental or deduplicated backups, signing, `RunNow` control, pull-style sources.
+An S3 sink and Prometheus / webhook reporters fit the v1 interfaces without core changes.

@@ -1,28 +1,69 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/A-jay98/sealpost/docs/schemas/seal.v1.schema.json",
+  "$id": "https://raw.githubusercontent.com/A-jay98/sealpost/main/docs/schemas/seal.v1.schema.json",
   "title": "sealpost seal manifest (sealpost/seal.json, last tar entry inside the sealed object)",
   "type": "object",
   "additionalProperties": false,
-  "required": ["version", "format", "job", "run", "sealed_at", "tool", "artifacts"],
+  "required": [
+    "version",
+    "format",
+    "job",
+    "run",
+    "sealed_at",
+    "tool",
+    "artifacts"
+  ],
   "properties": {
-    "version": {"const": 1},
-    "format": {"const": "sealpost/v1"},
-    "job": {"type": "string"},
-    "run": {"type": "string"},
-    "sealed_at": {"type": "string", "format": "date-time"},
-    "tool": {"type": "string", "description": "sealpost version"},
+    "version": {
+      "const": 1
+    },
+    "format": {
+      "const": "sealpost/v1"
+    },
+    "job": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,62}$"
+    },
+    "run": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+    },
+    "sealed_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "tool": {
+      "type": "string",
+      "description": "sealpost version"
+    },
     "artifacts": {
       "type": "array",
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["path", "bytes", "sha256", "mode"],
+        "required": [
+          "path",
+          "bytes",
+          "sha256",
+          "mode"
+        ],
         "properties": {
-          "path": {"type": "string"},
-          "bytes": {"type": "integer", "minimum": 0},
-          "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-          "mode": {"type": "string", "pattern": "^0[0-7]{3}$"}
+          "path": {
+            "type": "string",
+            "pattern": "^(?!.*(^|/)\\.{1,2}(/|$))[^/\\\\\\u0000]+(/[^/\\\\\\u0000]+)*$"
+          },
+          "bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "mode": {
+            "type": "string",
+            "pattern": "^0[0-7]{3}$"
+          }
         }
       }
     }

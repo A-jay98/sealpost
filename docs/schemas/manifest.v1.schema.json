@@ -1,37 +1,67 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/A-jay98/sealpost/docs/schemas/manifest.v1.schema.json",
+  "$id": "https://raw.githubusercontent.com/A-jay98/sealpost/main/docs/schemas/manifest.v1.schema.json",
   "title": "sealpost producer manifest (sealpost.json)",
   "type": "object",
   "additionalProperties": false,
-  "required": ["version"],
+  "required": [
+    "version"
+  ],
   "properties": {
-    "version": {"const": 1},
-    "created_at": {"type": "string", "format": "date-time"},
+    "version": {
+      "const": 1
+    },
+    "created_at": {
+      "type": "string",
+      "format": "date-time"
+    },
     "producer": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["name"],
+      "required": [
+        "name"
+      ],
       "properties": {
-        "name": {"type": "string", "minLength": 1, "maxLength": 128},
-        "version": {"type": "string", "maxLength": 128}
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "version": {
+          "type": "string",
+          "maxLength": 128
+        }
       }
     },
     "labels": {
       "type": "object",
       "maxProperties": 32,
-      "propertyNames": {"pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"},
-      "additionalProperties": {"type": "string", "maxLength": 256}
+      "propertyNames": {
+        "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"
+      },
+      "additionalProperties": {
+        "type": "string",
+        "maxLength": 256
+      }
     },
     "artifacts": {
       "type": "array",
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["path"],
+        "required": [
+          "path"
+        ],
         "properties": {
-          "path": {"type": "string", "pattern": "^(?!/)(?!.*(^|/)\\.\\.(/|$)).+$"},
-          "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+          "path": {
+            "type": "string",
+            "maxLength": 4096,
+            "pattern": "^(?!.*(^|/)\\.{1,2}(/|$))[^/\\\\\\u0000]+(/[^/\\\\\\u0000]+)*$"
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          }
         }
       }
     }
