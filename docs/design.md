@@ -385,6 +385,9 @@ Both use one bot client per token, with 429 `retry_after` handling and a configu
 
 ### 8.1 `telegram` sink
 
+- Settings: `bot_token_file`, `chat_id` (required to store, not to restore), `api_url`, `part_bytes`
+  (1 to 20 000 000), `topics`. The topic cache is `topics.json` in the plugin state dir, guarded by a
+  file lock and keyed by chat id.
 - Chat: a **forum supergroup** (channels have no topics). The bot needs "manage topics" and
   "pin messages" admin rights.
 - One topic per job, created on first use (`createForumTopic`, name = job). Topic ids are cached in
