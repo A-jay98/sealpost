@@ -76,7 +76,7 @@ pkgs.testers.runNixOSTest {
 
     # A second run produced by the producer user itself (path unit trigger).
     machine.succeed("su example -s /bin/sh -c 'SEALPOST_CONFIG=/etc/sealpost/config.json sealpost produce example-app -- sh -c \"echo second > \\$SEALPOST_OUT/two.txt\"'")
-    machine.wait_until_succeeds("test $(ls ${spool}/status/runs | wc -l) -eq 2", timeout=120)
+    machine.wait_until_succeeds("test $(ls ${spool}/status/runs/*.json | wc -l) -eq 2", timeout=120)
 
     # Producer can read the status but not change it, and cannot see private paths.
     machine.succeed("su example -s /bin/sh -c 'jq -e .state ${spool}/status/latest.json'")

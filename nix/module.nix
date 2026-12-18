@@ -226,7 +226,7 @@ in
     };
 
     dataDir = mkOption {
-      type = types.path;
+      type = types.pathWith { absolute = true; inStore = false; };
       default = "/var/lib/sealpost";
       description = "Holds `spool/` (shared with producers) and `state/` (private).";
     };
@@ -239,7 +239,7 @@ in
     };
 
     credentials = mkOption {
-      type = types.attrsOf types.path;
+      type = types.attrsOf (types.pathWith { absolute = true; inStore = false; });
       default = { };
       example = { telegram-token = "/run/secrets/telegram-token"; };
       description = ''
