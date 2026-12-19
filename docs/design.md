@@ -415,15 +415,25 @@ Both use one bot client per token, with 429 `retry_after` handling and a configu
 
 ### 8.2 `telegram` reporter
 
+- Settings: `bot_token_file`, `chat_id`, `api_url`, `status_topic` (name, default `Status`),
+  `status_topic_id` (use an existing topic), `topics` (job to topic id, for failures and notices),
+  `notices` (default false), `controls` (`allowed_user_ids`, required and non-empty when present).
+- Chat: a forum supergroup, or a private chat with the bot that has topics enabled (the topic calls
+  are the same). The bot needs "manage topics" and "pin messages" in a group.
 - A `Status` topic with one pinned message per sealpost `instance`, edited after every event: one
   line per job with last result, age and size, rendered from `Deps.Controller` (all jobs), not from
-  the single event. Concurrent ship processes serialise on a `flock` in the reporter's state dir,
-  where the topic and pinned message ids are stored.
-- Optional per-run notices in the job's topic (off by default; the index message already shows
-  success). Final failures are always posted, with notification.
-- Controls (in `sealpost serve`): long-polls `getUpdates`; `/status [job]`, `/jobs`. Commands are
-  accepted only from the configured chat and from `allowed_user_ids`. Only one process may poll
-  per bot token, so `ship` never polls.
+  the single event (the event's record overrides the controller's view of its own job, which may lag).
+  Concurrent ship processes serialise on a `flock` in the reporter's state dir, where the topic and
+  pinned message ids are stored (`status.json`). "message is not modified" is not an error; a deleted
+  status message or topic is recreated.
+- Final failures are always posted with notification, in the job's topic from `topics` or else in the
+  Status topic. Optional per-run notices (`notices`, off by default; the index message already
+  shows success) are silent and go to the same place.
+- Controls (`sealpost serve`, which hosts every reporter that implements `Controls`): long-polls
+  `getUpdates` and answers `/status [job]` and `/jobs` in the topic the command came from. Commands
+  are accepted only from `chat_id` and from `allowed_user_ids`; everything else is ignored silently.
+  The update offset is stored in the state dir so acknowledged commands are not replayed. Only one
+  process may poll per bot token, so `ship` never polls.
 
 ## 9. Restore
 
