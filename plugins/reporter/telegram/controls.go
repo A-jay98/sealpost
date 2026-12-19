@@ -3,6 +3,7 @@ package telegram
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -26,6 +27,10 @@ func (c *controlled) Serve(ctx context.Context, ctl plugin.Controller) error {
 		if err != nil {
 			if ctx.Err() != nil {
 				break
+			}
+			var ae *tg.APIError
+			if errors.As(err, &ae) && (ae.Code == 401 || ae.Code == 403 || ae.Code == 404) {
+				return fmt.Errorf("telegram rejected the bot token: %w", err) // permanent: let the unit fail visibly
 			}
 			c.log.Warn("getUpdates failed", "err", err, "retry_in", backoff)
 			if !sleep(ctx, backoff) {
