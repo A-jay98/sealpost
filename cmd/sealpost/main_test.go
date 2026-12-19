@@ -27,7 +27,7 @@ func TestRun(t *testing.T) {
 		{[]string{"restore"}, 2, "required"},
 		{[]string{"verify"}, 2, "required"},
 		{[]string{"produce", "--config", "x", "job"}, 2, "usage: sealpost produce"},
-		{[]string{"serve"}, 1, "not implemented"},
+		{[]string{"serve"}, 2, "--config"},
 	}
 	for _, tc := range tests {
 		var out, errb bytes.Buffer

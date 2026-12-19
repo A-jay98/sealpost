@@ -127,7 +127,21 @@ type Document struct {
 type Message struct {
 	MessageID       int64     `json:"message_id"`
 	MessageThreadID int64     `json:"message_thread_id"`
+	IsTopicMessage  bool      `json:"is_topic_message"`
 	Document        *Document `json:"document"`
+	Text            string    `json:"text"`
+	Chat            struct {
+		ID int64 `json:"id"`
+	} `json:"chat"`
+	From *struct {
+		ID int64 `json:"id"`
+	} `json:"from"`
+}
+
+// Update is one getUpdates item (messages only).
+type Update struct {
+	UpdateID int64    `json:"update_id"`
+	Message  *Message `json:"message"`
 }
 
 // File is a getFile result.
@@ -278,6 +292,21 @@ func (c *Client) EditMessageText(ctx context.Context, chatID, messageID int64, t
 		return nil
 	}
 	return err
+}
+
+// GetUpdates long-polls for new messages. offset acknowledges every update
+// below it; timeout is the server-side wait.
+func (c *Client) GetUpdates(ctx context.Context, offset int64, timeout time.Duration) ([]Update, error) {
+	req := map[string]any{"offset": offset, "timeout": int(timeout / time.Second), "allowed_updates": []string{"message"}}
+	var out []Update
+	b, err := json.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
+	err = c.call(ctx, "getUpdates", timeout+apiTimeout, func() (io.Reader, string, error) {
+		return bytes.NewReader(b), "application/json", nil
+	}, &out)
+	return out, err
 }
 
 // PinChatMessage pins a message without notifying.

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -558,5 +559,76 @@ func TestUnrenameableRunStaysPendingWithoutRecord(t *testing.T) {
 	os.Chmod(d, 0o770)
 	if s := e.ship(); s.Succeeded != 1 {
 		t.Fatalf("after fixing permissions: %+v", s)
+	}
+}
+
+type ctlReporter struct{ started chan struct{} }
+
+var ctlErr error // set by the test before core.New
+
+func (c *ctlReporter) Report(context.Context, plugin.Event) error { return nil }
+func (c *ctlReporter) Serve(ctx context.Context, ctl plugin.Controller) error {
+	if _, err := ctl.Jobs(ctx); err != nil {
+		return err
+	}
+	close(c.started)
+	if ctlErr != nil {
+		return ctlErr
+	}
+	<-ctx.Done()
+	return nil
+}
+
+var ctlStarted chan struct{}
+
+func init() {
+	plugin.RegisterReporter("test-controls", func(string, json.RawMessage, plugin.Deps) (plugin.Reporter, error) {
+		return &ctlReporter{started: ctlStarted}, nil
+	})
+}
+
+func serveCore(t *testing.T, reporters string) *core.Core {
+	t.Helper()
+	dir := t.TempDir()
+	id, err := age.GenerateX25519Identity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := fmt.Sprintf(`{"version":1,"instance":"test","state_dir":%q,"spool_dir":%q,
+	 "sinks":{"mem":{"type":"memory"}},"reporters":{%s},
+	 "jobs":{"app":{"recipients":[%q],"sinks":["mem"]}}}`,
+		filepath.Join(dir, "state"), filepath.Join(dir, "spool"), reporters, id.Recipient().String())
+	cfg, err := config.Parse([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := core.New(cfg, core.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func TestServe(t *testing.T) {
+	c := serveCore(t, `"status":{"type":"status-file"}`)
+	if err := c.Serve(context.Background()); !errors.Is(err, core.ErrNoControls) {
+		t.Fatalf("want ErrNoControls, got %v", err)
+	}
+
+	ctlStarted, ctlErr = make(chan struct{}), nil
+	c = serveCore(t, `"status":{"type":"status-file"},"ctl":{"type":"test-controls"}`)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- c.Serve(ctx) }()
+	<-ctlStarted
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+
+	ctlStarted, ctlErr = make(chan struct{}), errors.New("poll failed")
+	c = serveCore(t, `"ctl":{"type":"test-controls"}`)
+	if err := c.Serve(context.Background()); err == nil || !strings.Contains(err.Error(), "poll failed") {
+		t.Fatalf("reporter error must surface: %v", err)
 	}
 }

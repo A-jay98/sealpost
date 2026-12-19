@@ -23,18 +23,7 @@ var commands = []command{
 	{"retry", "give a finally failed run another round of attempts", cmdRetry},
 	{"restore", "fetch, decrypt and unpack a sealed run", cmdRestore},
 	{"verify", "fetch a sealed run and check its hashes (no key needed)", cmdVerify},
-	{"serve", "run the interactive status/control listener", stub("serve")},
-}
-
-func stub(name string) func([]string, io.Writer, io.Writer) error {
-	return func(args []string, _, stderr io.Writer) error {
-		fs := flag.NewFlagSet(name, flag.ContinueOnError)
-		fs.SetOutput(stderr)
-		if err := fs.Parse(args); err != nil {
-			return errUsage
-		}
-		return fmt.Errorf("%s: not implemented yet", name)
-	}
+	{"serve", "run the interactive status/control listener", cmdServe},
 }
 
 func usage(w io.Writer) {

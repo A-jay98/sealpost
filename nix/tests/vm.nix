@@ -38,10 +38,19 @@ pkgs.testers.runNixOSTest {
         };
       };
       reporters.status.type = "status-file";
+      reporters.chat = {
+        type = "telegram";
+        settings = {
+          bot_token_file = "telegram-token";
+          chat_id = -1001234567890;
+          api_url = "http://127.0.0.1:8081";
+          controls.allowed_user_ids = [ 7 ];
+        };
+      };
       jobs.example-app = {
         producers = [ "example" ];
         sinks = [ "offsite" ];
-        reporters = [ "status" ];
+        reporters = [ "status" "chat" ];
         dump = {
           user = "example";
           command = ''
@@ -103,8 +112,22 @@ pkgs.testers.runNixOSTest {
     machine.succeed("cmp /root/restored/random.bin /srv/expected/random.bin")
     assert machine.succeed("cat /root/restored/sub/hello.txt") == "hello\n"
 
+    # Telegram reporter: pinned status message, and /status through `sealpost serve`.
+    machine.wait_for_unit("sealpost-serve.service")
+    def bot():
+        return json.loads(machine.succeed("curl -sf http://127.0.0.1:8081/_test/messages"))["result"]
+    machine.wait_until_succeeds("curl -sf http://127.0.0.1:8081/_test/messages | jq -e '.result.pinned | length == 1'")
+    st = [m for m in bot()["messages"] if m["text"].startswith("sealpost status")]
+    assert len(st) == 1 and "example-app: ok" in st[0]["text"], st
+    inject = "curl -sf -G http://127.0.0.1:8081/_test/inject --data-urlencode chat=-1001234567890 --data-urlencode "
+    machine.succeed(inject + "user=8 --data-urlencode text=/jobs")  # not allowed: no answer
+    machine.succeed(inject + "user=7 --data-urlencode text=/jobs")
+    machine.wait_until_succeeds("curl -sf http://127.0.0.1:8081/_test/messages | jq -e '[.result.messages[] | select(.text | startswith(\"example-app: source spool\"))] | length == 1'")
+    machine.succeed("systemctl is-active sealpost-serve.service")
+
     # Hardening of the network-facing unit stays low.
     machine.succeed("systemd-analyze security --threshold=30 --no-pager sealpost-ship@example-app.service >&2")
+    machine.succeed("systemd-analyze security --threshold=30 --no-pager sealpost-serve.service >&2")
     machine.succeed("systemd-analyze security --threshold=50 --no-pager sealpost-dump-example-app.service >&2")
   '';
 }

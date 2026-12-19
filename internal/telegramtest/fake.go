@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Msg is a stored message.
@@ -28,6 +29,14 @@ type Msg struct {
 	Deleted  bool
 }
 
+// Update is a queued incoming message (see Inject).
+type update struct {
+	id                      int64
+	chat, user, thread, msg int64
+	topic                   bool
+	text                    string
+}
+
 // Fake is the fake Bot API server.
 type Fake struct {
 	Srv *httptest.Server
@@ -38,6 +47,11 @@ type Fake struct {
 	Calls  map[string]int   // method -> count
 	next   int64
 	files  map[string]*Msg // file_id -> message
+	ups    []update
+	upID   int64
+
+	// Pinned lists "chat/message" of pinChatMessage calls, in order.
+	Pinned []string
 	nfile  int
 
 	// Hook runs before a method is handled; a non-zero status replaces the
@@ -62,6 +76,16 @@ func NewListener(l net.Listener) *Fake {
 	f.Srv = &httptest.Server{Listener: l, Config: &http.Server{Handler: http.HandlerFunc(f.serve)}}
 	f.Srv.Start()
 	return f
+}
+
+// Inject queues an incoming text message for getUpdates. thread 0 means a
+// chat without topics.
+func (f *Fake) Inject(chat, user, thread int64, text string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.upID++
+	f.next++
+	f.ups = append(f.ups, update{id: f.upID, chat: chat, user: user, thread: thread, msg: f.next, topic: thread != 0, text: text})
 }
 
 // Close stops the server.
@@ -122,6 +146,7 @@ func msgJSON(m *Msg) map[string]any {
 	out := map[string]any{"message_id": m.ID, "chat": map[string]any{"id": m.ChatID}}
 	if m.ThreadID != 0 {
 		out["message_thread_id"] = m.ThreadID
+		out["is_topic_message"] = true
 	}
 	if m.FileID != "" {
 		out["document"] = map[string]any{"file_id": m.FileID, "file_name": m.Name, "file_size": len(m.Data)}
@@ -134,6 +159,28 @@ func (f *Fake) newFile(m *Msg, token string) {
 	m.Owner = token
 	m.FileID = fmt.Sprintf("%s:F%d", token, f.nfile) // only valid for its bot
 	f.files[m.FileID] = m
+}
+
+// testEndpoint serves /_test/inject?chat=&user=&thread=&text= (queue an
+// incoming message) and /_test/messages (live text messages as JSON).
+func (f *Fake) testEndpoint(w http.ResponseWriter, r *http.Request, p string) {
+	q := r.URL.Query()
+	n := func(k string) int64 { v, _ := strconv.ParseInt(q.Get(k), 10, 64); return v }
+	if p == "_test/inject" {
+		f.Inject(n("chat"), n("user"), n("thread"), q.Get("text"))
+		ok(w, true)
+		return
+	}
+	var out []map[string]any
+	for _, m := range f.Live() {
+		if m.FileID == "" {
+			out = append(out, map[string]any{"chat": m.ChatID, "thread": m.ThreadID, "text": m.Caption, "silent": m.Silent})
+		}
+	}
+	f.mu.Lock()
+	pinned := append([]string(nil), f.Pinned...)
+	f.mu.Unlock()
+	ok(w, map[string]any{"messages": out, "pinned": pinned})
 }
 
 func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
@@ -149,6 +196,10 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_, _ = w.Write(m.Data)
+		return
+	}
+	if p == "_test/inject" || p == "_test/messages" { // helpers for the standalone fakebot
+		f.testEndpoint(w, r, p)
 		return
 	}
 	rest, found := strings.CutPrefix(p, "bot")
@@ -217,7 +268,7 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 		ok(w, msgJSON(m))
 	case "sendMessage":
 		f.next++
-		m := &Msg{ID: f.next, ChatID: num("chat_id"), ThreadID: num("message_thread_id"), Caption: args["text"]}
+		m := &Msg{ID: f.next, ChatID: num("chat_id"), ThreadID: num("message_thread_id"), Caption: args["text"], Silent: args["disable_notification"] == "true"}
 		f.Msgs = append(f.Msgs, m)
 		ok(w, msgJSON(m))
 	case "getFile":
@@ -245,8 +296,41 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		fail(w, 400, "Bad Request: message to delete not found")
-	case "editMessageText", "pinChatMessage":
+	case "editMessageText":
+		m := find(num("chat_id"), num("message_id"))
+		switch {
+		case m == nil:
+			fail(w, 400, "Bad Request: message to edit not found")
+		case m.Caption == args["text"]:
+			fail(w, 400, "Bad Request: message is not modified: specified new message content and reply markup are exactly the same as a current content and reply markup of the message")
+		default:
+			m.Caption = args["text"]
+			ok(w, msgJSON(m))
+		}
+	case "pinChatMessage":
+		f.Pinned = append(f.Pinned, fmt.Sprintf("%d/%d", num("chat_id"), num("message_id")))
 		ok(w, true)
+	case "getUpdates":
+		off := num("offset")
+		var out []any
+		for _, u := range f.ups {
+			if u.id >= off {
+				m := map[string]any{"message_id": u.msg, "chat": map[string]any{"id": u.chat}, "from": map[string]any{"id": u.user}, "text": u.text}
+				if u.topic {
+					m["message_thread_id"] = u.thread
+					m["is_topic_message"] = true
+				}
+				out = append(out, map[string]any{"update_id": u.id, "message": m})
+			}
+		}
+		if len(out) == 0 {
+			f.mu.Unlock()
+			time.Sleep(20 * time.Millisecond)
+			f.mu.Lock()
+			ok(w, []any{})
+			return
+		}
+		ok(w, out)
 	default:
 		fail(w, 404, "Not Found")
 	}

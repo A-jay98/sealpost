@@ -171,6 +171,43 @@ func (c *Core) Runs(ctx context.Context, job string, limit int) ([]plugin.RunRec
 	return recs, err
 }
 
+// ErrNoControls is returned by Serve when no reporter offers controls.
+var ErrNoControls = errors.New("no configured reporter offers controls")
+
+// Serve hosts every reporter that implements plugin.Controls until ctx ends or
+// one of them fails. It never writes run state.
+func (c *Core) Serve(ctx context.Context) error {
+	var hosted []string
+	for _, n := range sortedKeys(c.reporters) {
+		if _, ok := c.reporters[n].(plugin.Controls); ok {
+			hosted = append(hosted, n)
+		}
+	}
+	if len(hosted) == 0 {
+		return ErrNoControls
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	errs := make(chan error, len(hosted))
+	for _, n := range hosted {
+		go func() {
+			err := c.reporters[n].(plugin.Controls).Serve(ctx, c)
+			if err != nil {
+				err = fmt.Errorf("reporter %q: %w", n, err)
+			}
+			errs <- err
+		}()
+	}
+	var first error
+	for range hosted {
+		if err := <-errs; err != nil && first == nil {
+			first = err
+		}
+		cancel() // one controls surface ending stops the rest
+	}
+	return first
+}
+
 // ---- events -----------------------------------------------------------------
 
 func (c *Core) emit(ctx context.Context, j *jobRT, kind plugin.EventKind, rec *plugin.RunRecord, final bool) {
