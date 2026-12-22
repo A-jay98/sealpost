@@ -66,7 +66,7 @@ func (r *Reporter) Report(ctx context.Context, ev plugin.Event) error {
 	b = append(b, '\n')
 	dir := filepath.Join(r.spool, rec.Job, "status")
 	runs := filepath.Join(dir, "runs")
-	if err := os.MkdirAll(runs, 0o750); err != nil {
+	if err := ensureReadable(runs); err != nil {
 		return err
 	}
 	if err := fsutil.WriteAtomic(filepath.Join(runs, rec.Run+".json"), b, 0o640); err != nil {
@@ -76,6 +76,26 @@ func (r *Reporter) Report(ctx context.Context, ev plugin.Event) error {
 		return err
 	}
 	return r.prune(runs)
+}
+
+// ensureReadable creates dir so the job's group can read it. The mode is set
+// with chmod because the shipper's umask (0077 when hardened) would otherwise
+// strip group access; setgid keeps the group on the files inside.
+func ensureReadable(dir string) error {
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return err
+	}
+	const mode = os.ModeSetgid | 0o750
+	fi, err := os.Stat(dir)
+	if err != nil || fi.Mode()&(os.ModeSetgid|os.ModePerm) == mode {
+		return err
+	}
+	// setgid is best effort, as for the spool directories: some sandboxes
+	// forbid setting it.
+	if err := os.Chmod(dir, mode); err != nil { //nolint:gosec // group read is the point
+		return os.Chmod(dir, mode&^os.ModeSetgid) //nolint:gosec // as above
+	}
+	return nil
 }
 
 func (r *Reporter) prune(runs string) error {
