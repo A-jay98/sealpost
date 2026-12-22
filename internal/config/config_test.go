@@ -40,6 +40,7 @@ func TestParse(t *testing.T) {
 		{"bad sink name", `{"version":1,"state_dir":"/s","sinks":{"Bad Name":{"type":"memory"}}}`, "invalid name"},
 		{"bad job name", strings.Replace(base(good), `"app"`, `"App"`, 1), "invalid name"},
 		{"no recipients", base(`{"sinks":["a"]}`), "recipient"},
+		{"recipients file only", base(`{"recipients_file":"recipients","sinks":["a"]}`), ""},
 		{"bad recipient", base(`{"recipients":["age1nope"],"sinks":["a"]}`), "recipient"},
 		{"no sinks", base(`{"recipients":["RCP"]}`), "at least one required sink"},
 		{"undefined sink", base(`{"recipients":["RCP"],"sinks":["zzz"]}`), `unknown sink "zzz"`},

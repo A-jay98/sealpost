@@ -22,7 +22,21 @@ let
     sinks.offsite.type = "local";
     jobs.example-app.sinks = [ "offsite" ];
   };
+  # Recipients only from a credential file: valid, but the name must exist.
+  fromFile = failures {
+    recipientsFile = "age-recipients";
+    credentials.age-recipients = "/run/secrets/age-recipients";
+    sinks.offsite.type = "local";
+    jobs.example-app.sinks = [ "offsite" ];
+  };
+  fileWithoutCredential = failures {
+    sinks.offsite.type = "local";
+    jobs.example-app = { sinks = [ "offsite" ]; recipientsFile = "age-recipients"; };
+  };
   checks = {
+    "recipients file passes" = fromFile == [ ];
+    "recipients file needs its credential" = has "jobs.example-app recipients_file" fileWithoutCredential
+      && !(has "no age recipients" fileWithoutCredential);
     "invalid job name" = has "invalid job name" bad;
     "missing recipients" = has "no age recipients" bad;
     "unknown sink" = has "sinks/optionalSinks must name" bad;

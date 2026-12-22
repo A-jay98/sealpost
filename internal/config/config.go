@@ -46,14 +46,18 @@ type Plugin struct {
 
 // Job is one configured backup.
 type Job struct {
-	Source        Plugin   `json:"source"`
-	Recipients    []string `json:"recipients"`
-	Sinks         []string `json:"sinks"`
-	OptionalSinks []string `json:"optional_sinks"`
-	Reporters     []string `json:"reporters"`
-	ZstdLevel     int      `json:"zstd_level"`
-	MaxPlainBytes int64    `json:"max_plain_bytes"`
-	Retry         Retry    `json:"retry"`
+	Source     Plugin   `json:"source"`
+	Recipients []string `json:"recipients"`
+	// RecipientsFile names a file of further recipients, read each time a run
+	// is sealed (same rules as "*_file" settings), so the keys need not appear
+	// in the config.
+	RecipientsFile string   `json:"recipients_file"`
+	Sinks          []string `json:"sinks"`
+	OptionalSinks  []string `json:"optional_sinks"`
+	Reporters      []string `json:"reporters"`
+	ZstdLevel      int      `json:"zstd_level"`
+	MaxPlainBytes  int64    `json:"max_plain_bytes"`
+	Retry          Retry    `json:"retry"`
 }
 
 // Retry controls automatic retries of a failed run.
@@ -186,8 +190,8 @@ func (c *Config) finishJob(name string, j *Job) error {
 	if j.Source.Type == "spool" && c.SpoolDir == "" {
 		return fmt.Errorf("spool source needs spool_dir")
 	}
-	if len(j.Recipients) == 0 {
-		return fmt.Errorf("at least one age recipient is required")
+	if len(j.Recipients) == 0 && j.RecipientsFile == "" {
+		return fmt.Errorf("at least one age recipient or a recipients_file is required")
 	}
 	for _, r := range j.Recipients {
 		if _, err := ParseRecipient(r); err != nil {
@@ -265,4 +269,26 @@ func ParseRecipient(s string) (age.Recipient, error) {
 		return age.ParseHybridRecipient(s)
 	}
 	return age.ParseX25519Recipient(s)
+}
+
+// ParseRecipientsFile parses a recipients file: one recipient per line, as
+// accepted by ParseRecipient, with blank lines and `#` comments ignored. A
+// file without any recipient is an error, so a run is never sealed to fewer
+// keys than intended.
+func ParseRecipientsFile(b []byte) ([]string, error) {
+	var out []string
+	for i, line := range strings.Split(string(b), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if _, err := ParseRecipient(line); err != nil {
+			return nil, fmt.Errorf("line %d: %w", i+1, err)
+		}
+		out = append(out, line)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("no recipients")
+	}
+	return out, nil
 }

@@ -200,8 +200,9 @@ artifacts ─▶ archive/tar ─▶ klauspost/compress/zstd ─▶ filippo.io/ag
   sealed bytes. After reading a file, its size and mtime are checked against the tar header; a
   change means the producer is still writing, and the run fails with `modified`.
 - zstd level configurable (default 3, 1..22). age recipients: one or more `age1…` X25519 keys or
-  hybrid post-quantum `age1pq1…` keys per job;
-  the shipping host never holds an identity.
+  hybrid post-quantum `age1pq1…` keys per job (age refuses to mix the two kinds in one file);
+  the shipping host never holds an identity. Recipients come from the job's `recipients`, its
+  `recipients_file`, or both (§6).
 - The sealed stream goes to `<state_dir>/jobs/<job>/staging/<run>.age` (0600). Staging trades disk space for:
   retrying any byte range, several sinks per job, and resuming after a crash without re-sealing
   (age output is non-deterministic, so re-sealing would orphan earlier uploads). The staging file
@@ -320,6 +321,13 @@ One JSON file (the NixOS module generates it). Secrets never appear in it: any s
 `_file` names a file to read, and `${CREDENTIALS_DIRECTORY}` is expanded so systemd credentials work. A bare name with no `/` is
 resolved inside `$CREDENTIALS_DIRECTORY`.
 
+A job's `recipients_file` follows the same rules. It lists one recipient per line, with blank
+lines and `#` comments ignored, and keeps public keys out of the config and the Nix store for
+deployments that don't want them published. It is read every time a run is sealed, so a rotated
+file applies to the next run. A job needs `recipients`, `recipients_file`, or both. If the file
+is missing, unreadable, holds no recipient or has an invalid line, the run fails with `seal`
+before anything is encrypted or uploaded, and is retried like any other failure.
+
 ```json
 {
   "version": 1,
@@ -341,6 +349,7 @@ resolved inside `$CREDENTIALS_DIRECTORY`.
     "example": {
       "source": {"type": "spool", "settings": {}},
       "recipients": ["age1…"],
+      "recipients_file": "age-recipients",
       "sinks": ["offsite"],
       "optional_sinks": [],
       "reporters": ["status", "chat"],
@@ -461,6 +470,7 @@ services.sealpost = {
   instance = config.networking.hostName;
   dataDir = "/var/lib/sealpost";        # holds spool/ and state/
   recipients = [ "age1…" ];             # default for all jobs
+  recipientsFile = "age-recipients";    # default for all jobs; a credential name or a path
   credentials = { telegram-token = "/run/secrets/telegram-token"; };  # LoadCredential
   sinks.offsite = { type = "telegram"; settings = { chat_id = -100…; bot_token_file = "telegram-token"; }; };
   reporters.status = { type = "status-file"; };
@@ -471,6 +481,7 @@ services.sealpost = {
     group = "sealpost-example";         # created unless it already exists
     producers = [ "example" ];          # users added to the group
     recipients = null;                  # null → top-level recipients
+    recipientsFile = null;              # null → top-level recipientsFile
     sinks = [ "offsite" ]; optionalSinks = [ ]; reporters = [ "status" "chat" ];
     source = { type = "spool"; settings = { }; };
     dump = {                            # optional, null by default

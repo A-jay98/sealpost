@@ -39,6 +39,7 @@ type Core struct {
 	jobs      map[string]*jobRT
 	closers   []io.Closer
 	pool      plugin.ClientPool
+	secrets   plugin.SecretResolver
 }
 
 type jobRT struct {
@@ -63,7 +64,7 @@ func New(cfg *config.Config, o Options) (*Core, error) {
 	}
 	c := &Core{
 		cfg: cfg, log: o.Logger, store: NewStore(cfg.StateDir), now: o.Now, lockWait: o.LockTimeout,
-		sinks: map[string]plugin.Sink{}, reporters: map[string]plugin.Reporter{}, jobs: map[string]*jobRT{},
+		secrets: o.Secrets, sinks: map[string]plugin.Sink{}, reporters: map[string]plugin.Reporter{}, jobs: map[string]*jobRT{},
 	}
 	deps := func(kind, name string) (plugin.Deps, error) {
 		st, err := c.store.PluginDir(kind, name)

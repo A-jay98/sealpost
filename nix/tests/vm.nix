@@ -23,10 +23,13 @@ pkgs.testers.runNixOSTest {
 
     # Secret outside the module: readable by root only.
     environment.etc."test-secrets/telegram-token" = { text = "123456:test-token\n"; mode = "0400"; };
+    environment.etc."test-secrets/age-recipients" = { text = "# test key\n${recipient}\n"; mode = "0400"; };
 
     services.sealpost = {
       enable = true;
-      recipients = [ recipient ];
+      # From a credential, so the key is in neither the store nor the config.
+      recipientsFile = "age-recipients";
+      credentials.age-recipients = "/etc/test-secrets/age-recipients";
       credentials.telegram-token = "/etc/test-secrets/telegram-token";
       sinks.offsite = {
         type = "telegram";
@@ -76,6 +79,7 @@ pkgs.testers.runNixOSTest {
     assert out.split("\n")[:5] == ["2770 sealpost:sealpost-example-app", "2770 sealpost:sealpost-example-app", "700 sealpost:sealpost", "2750 sealpost:sealpost-example-app", "700 sealpost:sealpost"], out
     machine.succeed("id -nG sealpost | grep -qw sealpost-example-app")
     machine.succeed("id -nG example | grep -qw sealpost-example-app")
+    machine.fail("grep -q ${recipient} /etc/sealpost/config.json")
 
     # Scheduled dump unit, then the path unit ships it.
     machine.succeed("systemctl start sealpost-dump-example-app.service || { journalctl -u sealpost-dump-example-app --no-pager >&2; exit 1; }")
