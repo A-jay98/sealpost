@@ -108,10 +108,6 @@ func walkDir(d *os.File, prefix string, r *run) error {
 				err = plugin.Errorf(plugin.CodeSourceInvalid, "%q has several hard links; they are not allowed", rel)
 				break
 			}
-			if aerr := unix.Faccessat(fd, "", unix.R_OK, unix.AT_EACCESS|unix.AT_EMPTY_PATH); aerr != nil && !errors.Is(aerr, unix.ENOSYS) && !errors.Is(aerr, unix.EINVAL) {
-				err = plugin.Errorf(plugin.CodePermissions, "%q is not readable by the shipper", rel)
-				break
-			}
 			r.entries = append(r.entries, entry{rel: rel, size: fi.Size(), mode: fi.Mode().Perm(), modTime: fi.ModTime()})
 		default:
 			err = plugin.Errorf(plugin.CodeSourceInvalid, "%q is not a regular file or directory", rel)
