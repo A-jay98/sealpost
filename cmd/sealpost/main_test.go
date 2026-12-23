@@ -37,6 +37,10 @@ func TestRun(t *testing.T) {
 		{[]string{"retry", "job"}, 2, "usage: sealpost retry"},
 		{[]string{"ship", "--all", "--config", "/nonexistent"}, 1, "no such file"},
 		{[]string{"restore", "--help"}, 0, "--identity"},
+		{[]string{"restore", "--identity", "", "x.age"}, 2, "--identity is required"},
+		{[]string{""}, 2, "no command given"},
+		{[]string{"--"}, 2, "no command given"},
+		{[]string{"--", "ship", "--all"}, 2, "no command given"},
 	}
 	for _, tc := range tests {
 		var out, errb bytes.Buffer

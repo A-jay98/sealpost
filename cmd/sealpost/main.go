@@ -40,6 +40,12 @@ func newRoot() *cobra.Command {
 		Short:         "Seal artifacts and post them anywhere",
 		SilenceErrors: true, // run prints them
 		SilenceUsage:  true,
+		// Without this, cobra shows the help and exits 0 when it finds no
+		// command, for example in `sealpost -- ship --all`.
+		RunE: func(*cobra.Command, []string) error {
+			return usageError("no command given")
+		},
+		DisableFlagsInUseLine: true,
 	}
 	root.AddCommand(newShip(), newProduce(), newRetry(), newRestore(), newVerify(), newServe())
 	return root

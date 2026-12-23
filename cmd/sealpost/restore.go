@@ -273,6 +273,9 @@ func newRestore() *cobra.Command {
 		Short: "Fetch, decrypt and unpack a sealed run",
 		Args:  f.args,
 		RunE: runE(func(cmd *cobra.Command, _ []string) error {
+			if identity == "" { // given, but empty
+				return usageError("--identity is required")
+			}
 			return restore(&f, identity, out, cmd.OutOrStdout(), cmd.ErrOrStderr())
 		}),
 	}
