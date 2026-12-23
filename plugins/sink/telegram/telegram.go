@@ -244,7 +244,7 @@ func caption(obj plugin.Object, parts int) string {
 	if sm.Version != "" {
 		c += "\nsealpost " + sm.Version
 	}
-	c += "\n\nTo restore: save " + save + ", then run\nsealpost restore <this file>\nhttps://github.com/a-jay98/sealpost#restore"
+	c += "\n\nTo restore: save " + save + ", then run\nsealpost restore --identity <age key file> <this file>\nhttps://github.com/a-jay98/sealpost#restore"
 	return c
 }
 

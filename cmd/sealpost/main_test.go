@@ -196,11 +196,8 @@ func TestRestoreFromDownload(t *testing.T) {
 		os.RemoveAll(filepath.Join(dir, d))
 	}
 
-	// The key is in its default place, and the restore lands in the working directory.
-	conf := filepath.Join(dir, "conf")
-	os.MkdirAll(filepath.Join(conf, "sealpost"), 0o700)
-	os.WriteFile(filepath.Join(conf, "sealpost", "identity.txt"), []byte(id.String()+"\n"), 0o600)
-	t.Setenv("XDG_CONFIG_HOME", conf)
+	idFile := filepath.Join(dir, "key.txt")
+	os.WriteFile(idFile, []byte(id.String()+"\n"), 0o600)
 
 	live := fake.Live()
 	parts, index := live[:len(live)-1], live[len(live)-1]
@@ -225,7 +222,7 @@ func TestRestoreFromDownload(t *testing.T) {
 		if c, o := sp(t, append([]string{"verify"}, args...)...); c != 0 || !strings.Contains(o, "ok:") {
 			t.Fatal(c, o)
 		}
-		if c, o := sp(t, append([]string{"restore"}, args...)...); c != 0 {
+		if c, o := sp(t, append([]string{"restore", "--identity", idFile}, args...)...); c != 0 {
 			t.Fatal(o)
 		}
 		if b, _ := os.ReadFile(filepath.Join("app-r1", "big")); !bytes.Equal(b, want) {
@@ -257,7 +254,7 @@ func TestRestoreFromDownload(t *testing.T) {
 			save(t, p.Name, b)
 		}
 		t.Chdir(t.TempDir())
-		c, o := sp(t, "restore", i)
+		c, o := sp(t, "restore", i, "--identity", idFile)
 		if c != 1 || !strings.Contains(o, parts[0].Name) || !strings.Contains(o, parts[1].Name) || strings.Contains(o, parts[2].Name) {
 			t.Error(c, o)
 		}
@@ -267,13 +264,16 @@ func TestRestoreFromDownload(t *testing.T) {
 	})
 	t.Run("arguments", func(t *testing.T) {
 		i := save(t, "i.json", index.Data)
-		if c, _ := sp(t, "restore", i, "other.json"); c != 2 {
+		if c, o := sp(t, "restore", i); c != 2 || !strings.Contains(o, "--identity is required") {
+			t.Error(c, o)
+		}
+		if c, _ := sp(t, "restore", "--identity", idFile, i, "other.json"); c != 2 {
 			t.Error("two inputs accepted")
 		}
-		if c, _ := sp(t, "restore", i, "--from", "other.json"); c != 2 {
+		if c, _ := sp(t, "restore", i, "--identity", idFile, "--from", "other.json"); c != 2 {
 			t.Error("positional and --from accepted")
 		}
-		if c, o := sp(t, "restore", save(t, "bad.json", []byte(`{"chat_id":1,"parts":[]}`))); c != 1 || !strings.Contains(o, "telegram index") {
+		if c, o := sp(t, "restore", save(t, "bad.json", []byte(`{"chat_id":1,"parts":[]}`)), "--identity", idFile); c != 1 || !strings.Contains(o, "telegram index") {
 			t.Error(c, o)
 		}
 	})

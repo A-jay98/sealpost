@@ -458,12 +458,12 @@ Both use one bot client per token, with 429 `retry_after` handling and a configu
 ## 9. Restore
 
 ```
-sealpost restore <run.age|index.json|record.json|ref> [--identity <age-key-file>] [--out <dir>] [sink flags]
+sealpost restore <run.age|index.json|record.json|ref> --identity <age-key-file> [--out <dir>] [sink flags]
 sealpost verify  <run.age|index.json|record.json|ref> [sink flags]      # fetch + hash check, no key needed
 ```
 
-- The input is the first argument or `--from`. `--identity` defaults to
-  `~/.config/sealpost/identity.txt`; `--out` defaults to `./<job>-<run>`, named by the archive.
+- The input is an argument, anywhere among the flags, or `--from`. `--identity` is always
+  required, so the key in use is never a surprise; `--out` defaults to `./<job>-<run>`, named by the archive.
 - **Disaster path, needs only the destination account and the identity:** save the run's
   `.age` file and pass it. For a split run, save the index and part files into one folder and pass the index. Parts are matched by size and sha256, not by name,
   and the sink is never contacted. If parts are missing and sink settings are given
