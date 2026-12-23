@@ -52,6 +52,11 @@ let
         default = null;
         description = "age recipients for this job. `null` uses `services.sealpost.recipients`.";
       };
+      recipientsFile = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Recipients file for this job. `null` uses `services.sealpost.recipientsFile`.";
+      };
       sinks = mkOption {
         type = types.listOf types.str;
         description = "Names of sinks that must all succeed for a run to succeed.";
@@ -137,6 +142,7 @@ let
   jobs = cfg.jobs;
   jobNames = lib.attrNames jobs;
   recipientsOf = j: if j.recipients == null then cfg.recipients else j.recipients;
+  recipientsFileOf = j: if j.recipientsFile == null then cfg.recipientsFile else j.recipientsFile;
   dumpJobs = lib.filterAttrs (_: j: j.dump != null) jobs;
 
   configFile = json.generate "sealpost.json" {
@@ -154,7 +160,8 @@ let
         optional_sinks = j.optionalSinks;
         zstd_level = j.zstdLevel;
         retry = { max_attempts = j.retry.maxAttempts; backoff = j.retry.backoff; };
-      } // lib.optionalAttrs (j.maxPlainBytes != null) { max_plain_bytes = j.maxPlainBytes; })
+      } // lib.optionalAttrs (j.maxPlainBytes != null) { max_plain_bytes = j.maxPlainBytes; }
+        // lib.optionalAttrs (recipientsFileOf j != null) { recipients_file = recipientsFileOf j; })
       jobs;
   };
 
@@ -205,7 +212,12 @@ let
         let v = p.settings.${k}; in
         lib.optional (lib.hasSuffix "_file" k && builtins.isString v && !(lib.hasInfix "/" v)) { inherit k v; })
       (lib.attrNames p.settings))
-    (lib.attrValues cfg.sinks ++ lib.attrValues cfg.reporters);
+    (lib.attrValues cfg.sinks ++ lib.attrValues cfg.reporters)
+  ++ lib.concatMap
+    (n:
+      let v = recipientsFileOf jobs.${n}; in
+      lib.optional (v != null && !(lib.hasInfix "/" v)) { k = "jobs.${n} recipients_file"; inherit v; })
+    jobNames;
 in
 {
   options.services.sealpost = {
@@ -236,6 +248,19 @@ in
       default = [ ];
       example = [ "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p" ];
       description = "Default age recipients (public keys) for all jobs. The host never holds an identity.";
+    };
+
+    recipientsFile = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      example = "age-recipients";
+      description = ''
+        Default recipients file for all jobs, used in addition to `recipients`: one age
+        recipient per line, blank lines and `#` comments ignored. A bare name (no `/`) is
+        an entry of `credentials`, so the keys stay out of the Nix store and the generated
+        config. It is read each time a run is sealed; if it is missing or holds no
+        recipient, the run fails and is not sealed.
+      '';
     };
 
     credentials = mkOption {
@@ -282,8 +307,8 @@ in
             message = "services.sealpost.jobs.${n}: invalid job name (want ${nameRE})";
           }
           {
-            assertion = recipientsOf jobs.${n} != [ ];
-            message = "services.sealpost.jobs.${n}: no age recipients (set the job's or services.sealpost.recipients)";
+            assertion = recipientsOf jobs.${n} != [ ] || recipientsFileOf jobs.${n} != null;
+            message = "services.sealpost.jobs.${n}: no age recipients (set recipients or recipientsFile, on the job or services.sealpost)";
           }
           {
             assertion = jobs.${n}.sinks != [ ];

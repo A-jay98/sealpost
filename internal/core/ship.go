@@ -10,6 +10,9 @@ import (
 	"os"
 	"slices"
 
+	"filippo.io/age"
+
+	"github.com/a-jay98/sealpost/internal/config"
 	"github.com/a-jay98/sealpost/internal/seal"
 	"github.com/a-jay98/sealpost/plugin"
 )
@@ -258,7 +261,12 @@ func (c *Core) attempt(ctx context.Context, j *jobRT, rec *plugin.RunRecord, run
 		if rec.Seal != nil {
 			prevSHA = rec.Seal.SHA256
 		}
-		res, err := c.sealToStaging(ctx, j, run, stg)
+		recips, recipStrs, err := c.recipients(j)
+		if err != nil {
+			c.finishFailure(ctx, j, rec, asRunError(err, plugin.CodeSeal), sum)
+			return nil
+		}
+		res, err := c.sealToStaging(ctx, j, run, stg, recips)
 		if err != nil {
 			if ctx.Err() != nil {
 				return c.interrupted(rec)
@@ -270,7 +278,7 @@ func (c *Core) attempt(ctx context.Context, j *jobRT, rec *plugin.RunRecord, run
 			c.resetSinks(rec) // earlier uploads hold a different encryption of this run
 		}
 		rec.Plain = &res.Plain
-		rec.Seal = &plugin.SealInfo{Format: seal.Format, Bytes: res.Bytes, SHA256: hex.EncodeToString(res.SHA256[:]), Recipients: j.recipStrs}
+		rec.Seal = &plugin.SealInfo{Format: seal.Format, Bytes: res.Bytes, SHA256: hex.EncodeToString(res.SHA256[:]), Recipients: recipStrs}
 		if err := c.store.Save(rec); err != nil {
 			return err
 		}
@@ -370,14 +378,41 @@ func (c *Core) stagedMatches(rec *plugin.RunRecord, path string) bool {
 	return err == nil && n == rec.Seal.Bytes && hex.EncodeToString(h.Sum(nil)) == rec.Seal.SHA256
 }
 
-func (c *Core) sealToStaging(ctx context.Context, j *jobRT, run plugin.Run, path string) (*seal.Result, error) {
+// recipients returns the job's configured recipients plus those in its
+// recipients_file, read afresh so a rotated file applies to the next run. A
+// missing, unreadable or empty file fails the run: nothing is sealed to a
+// partial set.
+func (c *Core) recipients(j *jobRT) ([]age.Recipient, []string, error) {
+	recips, strs := slices.Clone(j.recipients), slices.Clone(j.recipStrs)
+	if j.cfg.RecipientsFile == "" {
+		return recips, strs, nil
+	}
+	b, err := c.secrets.ReadFile(j.cfg.RecipientsFile)
+	if err != nil {
+		return nil, nil, plugin.Errorf(plugin.CodeSeal, "recipients_file: %v", err)
+	}
+	more, err := config.ParseRecipientsFile(b)
+	if err != nil {
+		return nil, nil, plugin.Errorf(plugin.CodeSeal, "recipients_file: %v", err)
+	}
+	for _, s := range more {
+		r, err := config.ParseRecipient(s)
+		if err != nil {
+			return nil, nil, plugin.Errorf(plugin.CodeSeal, "recipients_file: %v", err)
+		}
+		recips, strs = append(recips, r), append(strs, s)
+	}
+	return recips, strs, nil
+}
+
+func (c *Core) sealToStaging(ctx context.Context, j *jobRT, run plugin.Run, path string, recips []age.Recipient) (*seal.Result, error) {
 	tmp := path + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
 		return nil, plugin.Errorf(plugin.CodeSeal, "staging: %v", err)
 	}
 	res, err := seal.Seal(ctx, run, f, seal.Options{
-		Job: j.name, Run: run.Ref().ID, Recipients: j.recipients, ZstdLevel: j.cfg.ZstdLevel,
+		Job: j.name, Run: run.Ref().ID, Recipients: recips, ZstdLevel: j.cfg.ZstdLevel,
 		MaxPlainBytes: j.cfg.MaxPlainBytes, Tool: Version(), Now: c.now,
 	})
 	if err == nil {
