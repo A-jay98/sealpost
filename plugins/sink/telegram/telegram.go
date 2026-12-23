@@ -1,10 +1,11 @@
 // Package telegram is a sink that stores sealed objects in a Telegram forum
-// supergroup: one topic per job, the object cut into parts that are sent as
-// documents, and a small JSON index document per run that makes it
-// restorable. See docs/design.md section 8.1.
+// supergroup or a private chat: one topic per job and one document per run. An
+// object over the upload limit is cut into parts, followed by a small JSON
+// index document that makes it restorable. See docs/design.md section 8.1.
 package telegram
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -31,7 +32,9 @@ func init() { plugin.RegisterSink("telegram", New) }
 const (
 	defaultPartBytes = 19 << 20
 	maxPartBytes     = tg.MaxDownload
-	maxIndexBytes    = 8 << 20
+	// Bots may upload 50 MB; leave room for the rest of the request.
+	maxSingleBytes = 49_000_000
+	maxIndexBytes  = 8 << 20
 )
 
 // Settings of the telegram sink.
@@ -39,8 +42,9 @@ type Settings struct {
 	BotTokenFile string           `json:"bot_token_file"`
 	ChatID       int64            `json:"chat_id"` // required to store; restore reads it from the locator
 	APIURL       string           `json:"api_url"`
-	PartBytes    int64            `json:"part_bytes"`
-	Topics       map[string]int64 `json:"topics"` // job -> existing topic id
+	SingleBytes  int64            `json:"single_bytes"` // largest object sent as one document
+	PartBytes    int64            `json:"part_bytes"`   // part size of larger objects
+	Topics       map[string]int64 `json:"topics"`       // job -> existing topic id
 }
 
 // Sink implements plugin.Sink and plugin.RefParser.
@@ -60,6 +64,15 @@ func New(name string, cfg json.RawMessage, d plugin.Deps) (plugin.Sink, error) {
 	}
 	if s.BotTokenFile == "" {
 		return nil, errors.New("settings: bot_token_file is required")
+	}
+	if s.SingleBytes == 0 {
+		s.SingleBytes = maxSingleBytes
+		if s.PartBytes != 0 {
+			s.SingleBytes = s.PartBytes
+		}
+	}
+	if s.SingleBytes < 1 || s.SingleBytes > maxSingleBytes {
+		return nil, fmt.Errorf("settings: single_bytes must be between 1 and %d (bots can upload at most 50 MB)", maxSingleBytes)
 	}
 	if s.PartBytes == 0 {
 		s.PartBytes = defaultPartBytes
@@ -106,8 +119,11 @@ type indexDoc struct {
 type locData struct {
 	ChatID         int64  `json:"chat_id"`
 	TopicID        int64  `json:"topic_id"`
-	IndexMessageID int64  `json:"index_message_id"`
-	IndexFileID    string `json:"index_file_id"`
+	IndexMessageID int64  `json:"index_message_id,omitempty"`
+	IndexFileID    string `json:"index_file_id,omitempty"`
+	// Index replaces the index message: for an object sent as one document,
+	// which has none, and for an index saved by hand (see index.go).
+	Index *indexDoc `json:"index,omitempty"`
 }
 
 // checkpoint is what Put persists after every sent part.
@@ -136,15 +152,20 @@ func (s *Sink) Put(ctx context.Context, obj plugin.Object, cp plugin.Checkpoint)
 		return plugin.Locator{}, errors.New("empty sealed object")
 	}
 	want := hex.EncodeToString(obj.SHA256[:])
+	partBytes := s.set.PartBytes
+	single := obj.Size <= s.set.SingleBytes
+	if single {
+		partBytes = obj.Size
+	}
 	var st checkpoint
 	if _, err := cp.Load(&st); err != nil {
 		return plugin.Locator{}, err
 	}
-	if st.SHA256 != want || st.PartBytes != s.set.PartBytes || st.ChatID != s.set.ChatID {
-		st = checkpoint{SHA256: want, PartBytes: s.set.PartBytes, ChatID: s.set.ChatID} // different object or layout: start over
+	if st.SHA256 != want || st.PartBytes != partBytes || st.ChatID != s.set.ChatID {
+		st = checkpoint{SHA256: want, PartBytes: partBytes, ChatID: s.set.ChatID} // different object or layout: start over
 	}
 	if st.IndexMsg != 0 {
-		return locator(locData{s.set.ChatID, st.TopicID, st.IndexMsg, st.IndexFile}), nil
+		return locator(locData{ChatID: s.set.ChatID, TopicID: st.TopicID, IndexMessageID: st.IndexMsg, IndexFileID: st.IndexFile}), nil
 	}
 	if st.TopicID == 0 {
 		t, err := s.topicFor(ctx, obj.Job)
@@ -156,21 +177,22 @@ func (s *Sink) Put(ctx context.Context, obj plugin.Object, cp plugin.Checkpoint)
 			return plugin.Locator{}, err
 		}
 	}
-	n := int((obj.Size + s.set.PartBytes - 1) / s.set.PartBytes)
+	n := int((obj.Size + partBytes - 1) / partBytes)
 	st.Parts = st.Parts[:min(len(st.Parts), n)]
-	buf := make([]byte, min(s.set.PartBytes, obj.Size))
+	buf := make([]byte, min(partBytes, obj.Size))
 	for i := len(st.Parts); i < n; i++ {
-		off := int64(i) * s.set.PartBytes
-		size := min(s.set.PartBytes, obj.Size-off)
+		off := int64(i) * partBytes
+		size := min(partBytes, obj.Size-off)
 		data := buf[:size]
 		if _, err := io.ReadFull(io.NewSectionReader(obj.Body, off, size), data); err != nil {
 			return plugin.Locator{}, fmt.Errorf("read part %d: %w", i+1, err)
 		}
 		sum := sha256.Sum256(data)
-		msg, err := s.cl.SendDocument(ctx, tg.SendDocumentParams{
-			ChatID: s.set.ChatID, ThreadID: st.TopicID, Silent: true, Data: data,
-			Filename: fmt.Sprintf("%s-%s.part%04dof%04d", obj.Job, obj.Run, i+1, n),
-		})
+		doc := tg.SendDocumentParams{ChatID: s.set.ChatID, ThreadID: st.TopicID, Silent: true, Data: data, Filename: partName(obj.Job, obj.Run, i+1, n)}
+		if single {
+			doc.Filename, doc.Silent, doc.Caption = singleName(obj.Job, obj.Run), false, caption(obj, n)
+		}
+		msg, err := s.cl.SendDocument(ctx, doc)
 		if err != nil {
 			return plugin.Locator{}, fmt.Errorf("send part %d/%d: %w", i+1, n, err)
 		}
@@ -184,6 +206,9 @@ func (s *Sink) Put(ctx context.Context, obj plugin.Object, cp plugin.Checkpoint)
 	}
 	doc := indexDoc{Version: 1, Job: obj.Job, Run: obj.Run, ChatID: s.set.ChatID, TopicID: st.TopicID,
 		Sealed: indexSealed{Bytes: obj.Size, SHA256: want}, Parts: st.Parts}
+	if single {
+		return locator(locData{ChatID: s.set.ChatID, TopicID: st.TopicID, Index: &doc}), nil
+	}
 	b, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
 		return plugin.Locator{}, err
@@ -202,7 +227,7 @@ func (s *Sink) Put(ctx context.Context, obj plugin.Object, cp plugin.Checkpoint)
 	if err := cp.Save(&st); err != nil {
 		return plugin.Locator{}, err
 	}
-	return locator(locData{s.set.ChatID, st.TopicID, st.IndexMsg, st.IndexFile}), nil
+	return locator(locData{ChatID: s.set.ChatID, TopicID: st.TopicID, IndexMessageID: st.IndexMsg, IndexFileID: st.IndexFile}), nil
 }
 
 func caption(obj plugin.Object, parts int) string {
@@ -210,10 +235,16 @@ func caption(obj plugin.Object, parts int) string {
 	if sm.Job == "" {
 		sm = plugin.Summary{Job: obj.Job, Run: obj.Run, Bytes: obj.Size, SHA256: hex.EncodeToString(obj.SHA256[:])}
 	}
-	c := fmt.Sprintf("%s %s\n%s in %d part(s)\nsha256 %s", sm.Job, sm.Run, humanBytes(sm.Bytes), parts, sm.SHA256)
+	size, save := humanBytes(sm.Bytes), "this file"
+	if parts > 1 {
+		size += fmt.Sprintf(" in %d parts", parts)
+		save = "this file and its parts to one folder"
+	}
+	c := fmt.Sprintf("%s %s\n%s\nsha256 %s", sm.Job, sm.Run, size, sm.SHA256)
 	if sm.Version != "" {
 		c += "\nsealpost " + sm.Version
 	}
+	c += "\n\nTo restore: save " + save + ", then run\nsealpost restore <this file>\nhttps://github.com/a-jay98/sealpost#restore"
 	return c
 }
 
@@ -282,6 +313,9 @@ func (s *Sink) topicFor(ctx context.Context, job string) (int64, error) {
 
 // ---- Open ------------------------------------------------------------------
 
+// ageMagic starts every (binary) age file.
+const ageMagic = "age-encryption.org/v1\n"
+
 var (
 	hexRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	// https://t.me/c/<chat>/<topic>/<msg> or https://t.me/c/<chat>/<msg>
@@ -293,22 +327,47 @@ func (s *Sink) Open(ctx context.Context, loc plugin.Locator) (io.ReadCloser, err
 		return nil, fmt.Errorf("locator type %q is not a telegram locator", loc.Type)
 	}
 	var l locData
-	if err := json.Unmarshal(loc.Data, &l); err != nil || l.ChatID == 0 || l.IndexMessageID == 0 {
+	if err := json.Unmarshal(loc.Data, &l); err != nil || l.ChatID == 0 || (l.IndexMessageID == 0 && l.Index == nil) {
 		return nil, errors.New("bad telegram locator")
 	}
-	raw, err := s.fetch(ctx, l.ChatID, l.IndexMessageID, l.IndexFileID, maxIndexBytes)
-	if err != nil {
-		return nil, fmt.Errorf("fetch index: %w", err)
+	doc := l.Index
+	if doc == nil {
+		rc, err := s.open(ctx, l.ChatID, l.IndexMessageID, l.IndexFileID)
+		if err != nil {
+			return nil, fmt.Errorf("fetch index: %w", err)
+		}
+		br := bufio.NewReader(rc)
+		if head, _ := br.Peek(len(ageMagic)); string(head) == ageMagic {
+			// A link to a run sent as one document. No hash is known here, but
+			// age authenticates the content when it is decrypted.
+			return struct {
+				io.Reader
+				io.Closer
+			}{br, rc}, nil
+		}
+		raw, err := io.ReadAll(io.LimitReader(br, maxIndexBytes+1))
+		rc.Close()
+		if err != nil {
+			return nil, fmt.Errorf("fetch index: %w", err)
+		}
+		if len(raw) > maxIndexBytes {
+			return nil, errors.New("fetch index: document too large")
+		}
+		doc = &indexDoc{}
+		if err := json.Unmarshal(raw, doc); err != nil {
+			return nil, fmt.Errorf("bad index document: %w", err)
+		}
 	}
-	var doc indexDoc
-	if err := json.Unmarshal(raw, &doc); err != nil {
+	sum, err := validateIndex(doc, l)
+	if err != nil {
 		return nil, fmt.Errorf("bad index document: %w", err)
 	}
-	sum, err := validateIndex(&doc, l)
-	if err != nil {
-		return nil, fmt.Errorf("bad index document: %w", err)
-	}
-	pr := &partReader{ctx: ctx, s: s, doc: &doc}
+	pr := &partReader{doc: doc, open: func(p indexPart) (io.ReadCloser, error) {
+		if p.Bytes > tg.MaxDownload {
+			return nil, fmt.Errorf("%s in message %d is over the 20 MB that bots can download: save it from the chat by hand, then run sealpost restore <file>", singleName(doc.Job, doc.Run), p.MessageID)
+		}
+		return s.open(ctx, doc.ChatID, p.MessageID, p.FileID)
+	}}
 	return plugin.VerifiedReader(pr, doc.Sealed.Bytes, sum), nil
 }
 
@@ -333,7 +392,7 @@ func validateIndex(d *indexDoc, l locData) (sum [32]byte, err error) {
 		switch {
 		case p.N != i+1:
 			return sum, fmt.Errorf("part %d out of order", p.N)
-		case p.Bytes < 1 || p.Bytes > maxPartBytes:
+		case p.Bytes < 1 || p.Bytes > maxSingleBytes:
 			return sum, fmt.Errorf("part %d has bad size %d", p.N, p.Bytes)
 		case !hexRe.MatchString(p.SHA256) || p.MessageID == 0:
 			return sum, fmt.Errorf("part %d is malformed", p.N)
@@ -348,25 +407,9 @@ func validateIndex(d *indexDoc, l locData) (sum [32]byte, err error) {
 	return sum, nil
 }
 
-// fetch downloads a document by file_id; if the file_id is empty or rejected
+// open downloads a document by file_id; if the file_id is empty or rejected
 // (it belongs to another bot) it recovers a fresh one by forwarding the
 // message into the chat's General topic and deleting the copy.
-func (s *Sink) fetch(ctx context.Context, chatID, msgID int64, fileID string, limit int64) ([]byte, error) {
-	rc, err := s.open(ctx, chatID, msgID, fileID)
-	if err != nil {
-		return nil, err
-	}
-	defer rc.Close()
-	b, err := io.ReadAll(io.LimitReader(rc, limit+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(b)) > limit {
-		return nil, errors.New("document too large")
-	}
-	return b, nil
-}
-
 func (s *Sink) open(ctx context.Context, chatID, msgID int64, fileID string) (io.ReadCloser, error) {
 	var f *tg.File
 	var err error
@@ -388,7 +431,7 @@ func (s *Sink) open(ctx context.Context, chatID, msgID int64, fileID string) (io
 func (s *Sink) recover(ctx context.Context, chatID, msgID int64) (*tg.File, error) {
 	fw, err := s.cl.ForwardMessage(ctx, chatID, 0, chatID, msgID, true)
 	if err != nil {
-		return nil, fmt.Errorf("file_id not usable and forwarding message %d failed (bot must be a group admin and the group must allow saving content): %w", msgID, err)
+		return nil, fmt.Errorf("file_id not usable and forwarding message %d failed (bot must be a group admin and the group must allow saving content; without the original bot, save the files from the chat by hand and restore from those): %w", msgID, err)
 	}
 	defer func() {
 		if derr := s.cl.DeleteMessage(context.WithoutCancel(ctx), chatID, fw.MessageID); derr != nil {
@@ -404,8 +447,7 @@ func (s *Sink) recover(ctx context.Context, chatID, msgID int64) (*tg.File, erro
 // partReader streams the parts one after another, verifying each part's size
 // and sha256 as it ends.
 type partReader struct {
-	ctx  context.Context
-	s    *Sink
+	open func(indexPart) (io.ReadCloser, error)
 	doc  *indexDoc
 	next int
 	cur  io.ReadCloser
@@ -423,7 +465,7 @@ func (r *partReader) Read(p []byte) (int, error) {
 				return 0, io.EOF
 			}
 			part := r.doc.Parts[r.next]
-			rc, err := r.s.open(r.ctx, r.doc.ChatID, part.MessageID, part.FileID)
+			rc, err := r.open(part)
 			if err != nil {
 				return 0, fmt.Errorf("part %d: %w", part.N, err)
 			}
@@ -459,7 +501,8 @@ func (r *partReader) Close() error {
 	return nil
 }
 
-// ParseRef accepts a link to the index message.
+// ParseRef accepts a link to the index message, or to a run sent as one
+// document.
 func (s *Sink) ParseRef(ref string) (plugin.Locator, error) {
 	m := linkRe.FindStringSubmatch(ref)
 	if m == nil {

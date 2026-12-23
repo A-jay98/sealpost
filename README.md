@@ -10,10 +10,45 @@ and posts the sealed result to a destination of your choice. The model is
 reporters are pluggable; sealing is not. Producers never see encryption keys or
 destination credentials.
 
-**Status: pre-alpha.** The core works end to end with the spool source, the
-`local` directory sink and the `status-file` reporter (`ship`, `produce`,
-`retry`, `restore`, `verify`). The Telegram sink and reporter, the NixOS module
-and `serve` are not built yet. See [docs/design.md](docs/design.md) for the v1 design.
+**Status: pre-alpha.** Sources: spool. Sinks: `telegram`, `local`. Reporters:
+`telegram`, `status-file`. Ships with a NixOS module (`services.sealpost`). See
+[docs/design.md](docs/design.md) for the design.
+
+## Restore
+
+You need your age identity (private key) and access to the Telegram chat. The
+machine that made the backup is not needed, and neither is the bot.
+
+1. In Telegram, open the job's topic and save the run's `.age` file.
+2. Run:
+
+   ```sh
+   nix run github:a-jay98/sealpost -- restore ~/Downloads/app-RUN.age
+   ```
+
+The key is read from `~/.config/sealpost/identity.txt` (or `--identity FILE`),
+and the result goes to `./<job>-<run>` (or `--out DIR`). Every restored file is
+checked against its recorded hash.
+
+A backup over 49 MB doesn't fit in one bot message, so it arrives as
+`.partNNNNofNNNN` files and an `.index.json`. Save them all to one folder and
+restore the `.index.json`. With many parts, save only the index and add
+`--set bot_token_file=./token` to download the rest through the bot that sent
+them.
+
+`sealpost verify` takes the same input and needs no key. For an `.age` file it
+prints the sha256 to compare with the one in the message.
+
+### Without sealpost
+
+A backup is a plain age file, so standard tools open it too:
+
+```sh
+age -d -i identity.txt app-RUN.age | zstd -d | tar -x
+cat app-RUN.part* | age -d -i identity.txt | zstd -d | tar -x   # split backup
+```
+
+The files are under `data/`. An `age1pq1…` key needs age 1.3 or newer.
 
 ## Development
 

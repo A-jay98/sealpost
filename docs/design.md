@@ -121,6 +121,8 @@ type Checkpoint interface {
 type RefParser interface { // restore: turn a human ref (URL, key) into a Locator
     ParseRef(ref string) (Locator, error)
 }
+// A sink that publishes an index document may also call RegisterIndexParser, so a
+// hand-downloaded index can start a restore.
 type Lister interface {    // restore: discover runs (e.g. S3 prefix listing)
     List(ctx context.Context, job string) ([]Locator, error)
 }
@@ -394,21 +396,28 @@ Both use one bot client per token, with 429 `retry_after` handling and a configu
 
 ### 8.1 `telegram` sink
 
-- Settings: `bot_token_file`, `chat_id` (required to store, not to restore), `api_url`, `part_bytes`
+- Settings: `bot_token_file`, `chat_id` (required to store, not to restore), `api_url`, `single_bytes`
+  (1 to 49 000 000, default 49 000 000, or `part_bytes` when only that is set), `part_bytes`
   (1 to 20 000 000), `topics`. The topic cache is `topics.json` in the plugin state dir, guarded by a
   file lock and keyed by chat id.
 - Chat: a **forum supergroup** (channels have no topics). The bot needs "manage topics" and
   "pin messages" admin rights.
 - One topic per job, created on first use (`createForumTopic`, name = job). Topic ids are cached in
   the sink's state dir; `topics: {job: id}` in settings pins them explicitly.
-- Parts: the sealed object is cut into `part_bytes` pieces (default 19 MiB, max 20 000 000, since
+- One message when possible: an object of up to `single_bytes` is one `sendDocument`,
+  `<job>-<run>.age`, with a caption carrying the `Summary` and the restore command. There is no index
+  message; the locator embeds the index instead (`index`). Bots can upload 50 MB but download only
+  20 MB, so an object between the two must be saved from the chat by hand to restore it. Set
+  `single_bytes` to 20000000 to keep every object fetchable with the bot token.
+- Parts: a larger object is cut into `part_bytes` pieces (default 19 MiB, max 20 000 000, since
   `getFile` only serves files up to 20 MB). Each part is a `sendDocument`
   (`<job>-<run>.part0001of0003`, silent). The checkpoint stores `message_id`, `file_id`, size and
   sha256 per part.
 - Index: after all parts, one `sendDocument` of `<job>-<run>.index.json` with a caption carrying
   the `Summary`. Content per `docs/schemas/telegram-index.v1.schema.json`: job, run, chat, topic,
   sealed size and sha256, and for every part its size, sha256, `message_id` and `file_id`.
-- Locator data: `{chat_id, topic_id, index_message_id, index_file_id}`.
+- Locator data: `{chat_id, topic_id, index_message_id, index_file_id}`, or `{chat_id, topic_id, index}`
+  for a single document.
 - Open: fetch the index by `index_file_id`, then each part by its `file_id` via `getFile`, verify
   each part's sha256, and stream the concatenation; the total sha256 is checked at EOF.
 - `file_id`s only work for the bot that received them. Bots cannot read history or fetch a message
@@ -418,7 +427,9 @@ Both use one bot client per token, with 429 `retry_after` handling and a configu
   takes the fresh `file_id`, and deletes the copy. This needs the bot to be an admin of the group
   and the group's "restrict saving content" setting off. To be checked against the live API before
   release.
-- RefParser: accepts links to the index message, `https://t.me/c/<id>/<topic>/<msg>` or
+- In a private chat with the bot there is no other admin bot that could forward, and no message
+  links. If the bot is lost, save the files by hand (section 9). A revoked token is not a lost bot.
+- RefParser: accepts links to the index message or to a single document, `https://t.me/c/<id>/<topic>/<msg>` or
   `https://t.me/c/<id>/<msg>`; the Bot API chat id is `-100<id>`.
 - Not in v1: deleting old messages (bots can only delete messages younger than 48 h).
 
@@ -447,15 +458,23 @@ Both use one bot client per token, with 429 `retry_after` handling and a configu
 ## 9. Restore
 
 ```
-sealpost restore --from <ref|record.json> --identity <age-key-file> --out <dir> [sink flags]
-sealpost verify  --from <ref|record.json> [sink flags]      # fetch + hash check, no key needed
+sealpost restore <run.age|index.json|record.json|ref> [--identity <age-key-file>] [--out <dir>] [sink flags]
+sealpost verify  <run.age|index.json|record.json|ref> [sink flags]      # fetch + hash check, no key needed
 ```
+
+- The input is the first argument or `--from`. `--identity` defaults to
+  `~/.config/sealpost/identity.txt`; `--out` defaults to `./<job>-<run>`, named by the archive.
+- **Disaster path, needs only the destination account and the identity:** save the run's
+  `.age` file and pass it. For a split run, save the index and part files into one folder and pass the index. Parts are matched by size and sha256, not by name,
+  and the sink is never contacted. If parts are missing and sink settings are given
+  (`--set bot_token_file=./token`; the type comes from the index), the whole object is fetched
+  through the sink instead. A sink opts in with `plugin.RegisterIndexParser`.
 
 - Works without the shipping host: the sink is built generically from `--sink <type>` plus
   `--set key=value` settings (the same keys as in config, so `--set bot_token_file=./token`), or
   from `--config <file> --sink-name <name>`. No plugin-specific flags, so new sinks need no CLI
-  changes. `--from` is a sink ref (e.g. a Telegram message link) or a run record / status file,
-  which already contains the locator.
+  changes. A sink ref is e.g. a Telegram message link; a run record / status file
+  already contains the locator.
 - Flow: `Sink.Open` (per-part and total sha256 verified) → age decrypt (authenticated, detects
   truncation) → zstd → tar extract into `<out>.partial/` → verify every artifact against
   `sealpost/seal.json` → rename to `<out>`. Any mismatch deletes the partial output and exits non-zero.
