@@ -84,6 +84,8 @@ pkgs.testers.runNixOSTest {
     # Scheduled dump unit, then the path unit ships it.
     machine.succeed("systemctl start sealpost-dump-example-app.service || { journalctl -u sealpost-dump-example-app --no-pager >&2; exit 1; }")
     machine.wait_until_succeeds("jq -e '.state == \"succeeded\"' ${spool}/status/latest.json", timeout=120)
+    # Remembered by id: runs made in the same second don't sort by age.
+    first = machine.succeed("jq -r .run ${spool}/status/latest.json").strip()
     machine.succeed("ls ${spool}/ready | wc -l | grep -qx 0")
     machine.succeed("ls ${spool}/work | wc -l | grep -qx 0")  # plain run deleted after success
 
@@ -108,10 +110,9 @@ pkgs.testers.runNixOSTest {
 
     # Restore with the test identity (token is root-only; restore as root, sink built from flags).
     machine.succeed("cp ${identity} /root/id.txt")
-    first = machine.succeed("ls ${spool}/status/runs | sort | head -n1").strip()
     machine.succeed(
         "sealpost restore --sink telegram --set bot_token_file=/etc/test-secrets/telegram-token"
-        " --set api_url=http://127.0.0.1:8081 --from ${spool}/status/runs/" + first +
+        " --set api_url=http://127.0.0.1:8081 --from ${spool}/status/runs/" + first + ".json"
         " --identity /root/id.txt --out /root/restored"
     )
     machine.succeed("cmp /root/restored/random.bin /srv/expected/random.bin")
