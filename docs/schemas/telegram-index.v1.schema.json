@@ -93,9 +93,11 @@
       "additionalProperties": false,
       "required": [
         "chat_id",
-        "topic_id",
-        "index_message_id",
-        "index_file_id"
+        "topic_id"
+      ],
+      "oneOf": [
+        { "required": ["index_message_id", "index_file_id"] },
+        { "required": ["index"] }
       ],
       "properties": {
         "chat_id": {
@@ -109,6 +111,10 @@
         },
         "index_file_id": {
           "type": "string"
+        },
+        "index": {
+          "description": "For an object sent as one document: an index document with one part (which may exceed the 20 MB part limit), since no index message exists.",
+          "type": "object"
         }
       }
     }

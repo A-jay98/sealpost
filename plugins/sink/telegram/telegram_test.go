@@ -342,11 +342,12 @@ func TestSettingsValidation(t *testing.T) {
 	os.WriteFile(tok, []byte("t"), 0o600)
 	deps := plugin.Deps{Clients: &plugin.ClientPool{}, State: e.dir}
 	for name, cfg := range map[string]string{
-		"no token":      `{"chat_id":1}`,
-		"part too big":  fmt.Sprintf(`{"bot_token_file":%q,"part_bytes":20000001}`, tok),
-		"negative part": fmt.Sprintf(`{"bot_token_file":%q,"part_bytes":-1}`, tok),
-		"unknown key":   fmt.Sprintf(`{"bot_token_file":%q,"nope":1}`, tok),
-		"missing file":  `{"bot_token_file":"/nonexistent/tok"}`,
+		"no token":       `{"chat_id":1}`,
+		"part too big":   fmt.Sprintf(`{"bot_token_file":%q,"part_bytes":20000001}`, tok),
+		"single too big": fmt.Sprintf(`{"bot_token_file":%q,"single_bytes":49000001}`, tok),
+		"negative part":  fmt.Sprintf(`{"bot_token_file":%q,"part_bytes":-1}`, tok),
+		"unknown key":    fmt.Sprintf(`{"bot_token_file":%q,"nope":1}`, tok),
+		"missing file":   `{"bot_token_file":"/nonexistent/tok"}`,
 	} {
 		if _, err := New("tg", json.RawMessage(cfg), deps); err == nil {
 			t.Errorf("%s: want error", name)
@@ -360,5 +361,66 @@ func TestSettingsValidation(t *testing.T) {
 	obj, _ := object(t, "app", "r1", 5)
 	if _, err := s.Put(context.Background(), obj, &memCP{}); err == nil || !strings.Contains(err.Error(), "chat_id") {
 		t.Errorf("want chat_id error, got %v", err)
+	}
+}
+
+func TestSingleMessage(t *testing.T) {
+	e := newEnv(t)
+	s := e.sink(t, "botA", 0, "")
+	obj, data := object(t, "app", "r1", 25_000_000) // over a part, under the upload limit
+	cp := &memCP{}
+	loc, err := s.Put(context.Background(), obj, cp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := e.fake.Live()
+	if len(live) != 1 || live[0].Name != "app-r1.age" || live[0].Silent || !bytes.Equal(live[0].Data, data) || !strings.Contains(live[0].Caption, "sealpost restore") {
+		t.Fatalf("want one captioned document, got %d messages", len(live))
+	}
+	if again, err := s.Put(context.Background(), obj, cp); err != nil || string(again.Data) != string(loc.Data) || len(e.fake.Live()) != 1 {
+		t.Errorf("finished put was not a no-op: %v", err)
+	}
+	// The bot could send it but cannot fetch it back.
+	if _, err := readAll(t, s, loc); err == nil || !strings.Contains(err.Error(), "by hand") {
+		t.Errorf("want advice to save the file by hand, got %v", err)
+	}
+
+	small, sdata := object(t, "app", "r2", 1000)
+	if loc, err = s.Put(context.Background(), small, &memCP{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range []*Sink{s, e.sink(t, "botB", 0, "")} { // file_id, then forwarding
+		if got, err := readAll(t, b, loc); err != nil || !bytes.Equal(got, sdata) {
+			t.Errorf("roundtrip: %v", err)
+		}
+	}
+
+	big, bdata := object(t, "app", "r3", maxSingleBytes+1)
+	if loc, err = s.Put(context.Background(), big, &memCP{}); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(e.fake.Live()); n != 2+3+1 { // two singles, 3 parts, index
+		t.Errorf("live messages = %d", n)
+	}
+	if got, err := readAll(t, s, loc); err != nil || !bytes.Equal(got, bdata) {
+		t.Errorf("split roundtrip: %v", err)
+	}
+}
+
+func TestLinkToSingleMessage(t *testing.T) {
+	e := newEnv(t)
+	s := e.sink(t, "botA", 0, "")
+	obj, _ := object(t, "app", "r1", 1000)
+	data := append([]byte(ageMagic), make([]byte, 1000)...)
+	obj.Body, obj.Size, obj.SHA256 = bytes.NewReader(data), int64(len(data)), sha256.Sum256(data)
+	if _, err := s.Put(context.Background(), obj, &memCP{}); err != nil {
+		t.Fatal(err)
+	}
+	loc, err := s.ParseRef(fmt.Sprintf("https://t.me/c/1234567890/%d", e.fake.Live()[0].ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := readAll(t, s, loc); err != nil || !bytes.Equal(got, data) {
+		t.Errorf("restore from link: %v", err)
 	}
 }

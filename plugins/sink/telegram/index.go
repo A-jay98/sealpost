@@ -37,7 +37,7 @@ func parseIndex(b []byte) (*plugin.IndexFile, error) {
 		return nil, err
 	}
 	return &plugin.IndexFile{
-		Job: d.Job, Run: d.Run, Locator: locator(l),
+		Locator: locator(l),
 		OpenDir: func(ctx context.Context, dir string) (io.ReadCloser, error) {
 			paths, err := findParts(ctx, dir, &d)
 			if err != nil {
@@ -108,6 +108,8 @@ func hashFile(path string) (string, error) {
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
+
+func singleName(job, run string) string { return job + "-" + run + ".age" }
 
 func partName(job, run string, n, total int) string {
 	return fmt.Sprintf("%s-%s.part%04dof%04d", job, run, n, total)

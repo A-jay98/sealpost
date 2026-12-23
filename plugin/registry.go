@@ -57,7 +57,6 @@ func RegisterReporter(typ string, f ReporterFactory) { register(reporters, "repo
 // IndexFile is a sink's index document that a person downloaded by hand. It is
 // the starting point of a restore that has no run record.
 type IndexFile struct {
-	Job, Run string
 	// Locator fetches the object through the sink the index came from.
 	Locator Locator
 	// OpenDir assembles the object from files in dir, as one verified stream,

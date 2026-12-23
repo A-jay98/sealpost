@@ -265,15 +265,6 @@ func TestRestoreFromDownload(t *testing.T) {
 			t.Error("output left behind")
 		}
 	})
-	t.Run("unsafe run name", func(t *testing.T) {
-		b := bytes.Replace(index.Data, []byte(`"run": "r1"`), []byte(`"run": "../../x"`), 1)
-		if bytes.Equal(b, index.Data) {
-			t.Fatal("index not changed")
-		}
-		if c, o := sp(t, "restore", save(t, "i.json", b)); c != 2 || !strings.Contains(o, "--out is required") {
-			t.Error(c, o)
-		}
-	})
 	t.Run("arguments", func(t *testing.T) {
 		i := save(t, "i.json", index.Data)
 		if c, _ := sp(t, "restore", i, "other.json"); c != 2 {
@@ -286,4 +277,66 @@ func TestRestoreFromDownload(t *testing.T) {
 			t.Error(c, o)
 		}
 	})
+}
+
+// TestRestoreSingleFile restores a run that was sent as one document.
+func TestRestoreSingleFile(t *testing.T) {
+	fake := telegramtest.New()
+	defer fake.Close()
+	dir := t.TempDir()
+	id, _ := age.GenerateX25519Identity()
+	idFile, tok, cfg := filepath.Join(dir, "key.txt"), filepath.Join(dir, "token"), filepath.Join(dir, "config.json")
+	os.WriteFile(idFile, []byte(id.String()+"\n"), 0o600)
+	os.WriteFile(tok, []byte("42:abc\n"), 0o600)
+	os.WriteFile(cfg, []byte(fmt.Sprintf(`{"version":1,"state_dir":"%[1]s/state","spool_dir":"%[1]s/spool",
+	  "sinks":{"tg":{"type":"telegram","settings":{"bot_token_file":%[3]q,"chat_id":4242,"api_url":%[4]q}}},
+	  "jobs":{"app":{"recipients":["%[2]s"],"sinks":["tg"]}}}`, dir, id.Recipient(), tok, fake.URL())), 0o600)
+	if c, o := sp(t, "produce", "--config", cfg, "--run", "r1", "app", "--", "sh", "-c", `printf hello > "$SEALPOST_OUT/a"`); c != 0 {
+		t.Fatal(o)
+	}
+	if c, o := sp(t, "ship", "--config", cfg, "--job", "app"); c != 0 {
+		t.Fatal(o)
+	}
+	live := fake.Live()
+	if len(live) != 1 || live[0].Name != "app-r1.age" {
+		t.Fatalf("want one message, got %+v", live)
+	}
+	saved := filepath.Join(dir, "app-r1 (1).age")
+	os.WriteFile(saved, live[0].Data, 0o600)
+	rec := filepath.Join(dir, "state", "jobs", "app", "runs", "r1.json")
+	for name, args := range map[string][]string{
+		"saved file": {saved},
+		"run record": {rec, "--sink", "telegram", "--set", "bot_token_file=" + tok, "--set", "api_url=" + fake.URL()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			if c, o := sp(t, append([]string{"verify"}, args...)...); c != 0 {
+				t.Fatal(o)
+			}
+			restore := append([]string{"restore"}, append(args, "--identity", idFile)...)
+			if c, o := sp(t, restore...); c != 0 {
+				t.Fatal(o)
+			}
+			if b, _ := os.ReadFile("app-r1/a"); string(b) != "hello" {
+				t.Errorf("restored %q", b)
+			}
+			if c, o := sp(t, restore...); c != 1 || !strings.Contains(o, "already exists") {
+				t.Error(c, o)
+			}
+			if e, _ := os.ReadDir("."); len(e) != 1 {
+				t.Errorf("leftovers: %v", e)
+			}
+		})
+	}
+}
+
+func TestOutName(t *testing.T) {
+	if n, err := outName("app", "r1"); n != "app-r1" || err != nil {
+		t.Error(n, err)
+	}
+	for _, v := range [][2]string{{"", "r"}, {"a", ""}, {"../x", "r"}, {"a", "../../x"}, {"..", "r"}, {"a", `..\x`}} {
+		if n, err := outName(v[0], v[1]); err == nil {
+			t.Errorf("accepted %q", n)
+		}
+	}
 }

@@ -19,29 +19,33 @@ destination credentials.
 You need your age identity (private key) and access to the Telegram chat. The
 machine that made the backup is not needed, and neither is the bot.
 
-1. In Telegram, open the job's topic and save the run's `….index.json` and all
-   its `….partNNNNofNNNN` files into one folder.
+1. In Telegram, open the job's topic and save the run's `.age` file.
 2. Run:
 
    ```sh
-   nix run github:a-jay98/sealpost -- restore ~/Downloads/app-RUN.index.json
+   nix run github:a-jay98/sealpost -- restore ~/Downloads/app-RUN.age
    ```
 
 The key is read from `~/.config/sealpost/identity.txt` (or `--identity FILE`),
-and the result goes to `./<job>-<run>` (or `--out DIR`). Every part, the whole
-object and every restored file are checked against their recorded hashes.
+and the result goes to `./<job>-<run>` (or `--out DIR`). Every restored file is
+checked against its recorded hash.
 
-With many parts, save only the index and let sealpost download the rest with
-the token of the bot that sent them: add `--set bot_token_file=./token`.
+A backup over 49 MB doesn't fit in one bot message, so it arrives as
+`.partNNNNofNNNN` files and an `.index.json`. Save them all to one folder and
+restore the `.index.json`. With many parts, save only the index and add
+`--set bot_token_file=./token` to download the rest through the bot that sent
+them.
 
-`sealpost verify` takes the same input and checks a backup without the key.
+`sealpost verify` takes the same input and needs no key. For an `.age` file it
+prints the sha256 to compare with the one in the message.
 
 ### Without sealpost
 
-A backup is a plain age file cut into parts, so standard tools open it too:
+A backup is a plain age file, so standard tools open it too:
 
 ```sh
-cat app-RUN.part* | age -d -i identity.txt | zstd -d | tar -x
+age -d -i identity.txt app-RUN.age | zstd -d | tar -x
+cat app-RUN.part* | age -d -i identity.txt | zstd -d | tar -x   # split backup
 ```
 
 The files are under `data/`. An `age1pq1…` key needs age 1.3 or newer.

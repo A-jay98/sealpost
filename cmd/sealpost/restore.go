@@ -95,7 +95,7 @@ type fromFlags struct {
 
 func (f *fromFlags) parse(fs *flag.FlagSet, args []string) error {
 	f.register(fs)
-	fs.StringVar(&f.from, "from", "", "what to fetch: a downloaded index file, a run record / status file (*.json), or a sink reference; may also be given as the first argument")
+	fs.StringVar(&f.from, "from", "", "what to fetch: a downloaded backup or index file, a run record / status file (*.json), or a sink reference; may also be given as the first argument")
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		f.from, args = args[0], args[1:]
 	}
@@ -110,21 +110,27 @@ func (f *fromFlags) parse(fs *flag.FlagSet, args []string) error {
 		return usageErr(fs.Output(), "give exactly one thing to fetch")
 	}
 	if f.from == "" {
-		return usageErr(fs.Output(), "an index file, run record or --from is required")
+		return usageErr(fs.Output(), "a backup file, index file, run record or --from is required")
 	}
 	return nil
 }
 
 // target is what --from points at.
 type target struct {
-	job, run string           // empty when only a sink reference is known
-	want     *plugin.SealInfo // from a run record
-	open     func(context.Context) (io.ReadCloser, error)
+	want *plugin.SealInfo // from a run record
+	open func(context.Context) (io.ReadCloser, error)
 }
 
 // resolve works out what --from is. cleanup is never nil.
 func (f *fromFlags) resolve(stderr io.Writer) (t *target, cleanup func(), err error) {
 	cleanup = func() {}
+	if f.sinkType == "" && f.sinkName == "" {
+		if ok, err := isAgeFile(f.from); err != nil {
+			return nil, cleanup, err
+		} else if ok {
+			return &target{open: func(context.Context) (io.ReadCloser, error) { return os.Open(f.from) }}, cleanup, nil
+		}
+	}
 	var raw []byte
 	if strings.HasSuffix(f.from, ".json") {
 		if raw, err = os.ReadFile(f.from); err != nil {
@@ -164,11 +170,29 @@ func (f *fromFlags) resolve(stderr io.Writer) (t *target, cleanup func(), err er
 		}
 		if (f.sinkName != "" && s.Name == f.sinkName) || (f.sinkName == "" && s.Locator.Type == typ) {
 			loc := *s.Locator
-			return &target{job: rec.Job, run: rec.Run, want: rec.Seal,
+			return &target{want: rec.Seal,
 				open: func(ctx context.Context) (io.ReadCloser, error) { return sink.Open(ctx, loc) }}, cleanup, nil
 		}
 	}
 	return nil, cleanup, fmt.Errorf("%s has no succeeded %q sink entry", f.from, typ)
+}
+
+// isAgeFile reports whether path is a sealed object saved to disk. A path that
+// does not exist is not an error: it may be a sink reference.
+func isAgeFile(path string) (bool, error) {
+	fi, err := os.Stat(path)
+	if err != nil || !fi.Mode().IsRegular() {
+		return false, nil
+	}
+	fd, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer fd.Close()
+	const magic = "age-encryption.org/v1\n"
+	b := make([]byte, len(magic))
+	n, _ := io.ReadFull(fd, b)
+	return string(b[:n]) == magic, nil
 }
 
 // resolveIndex restores from the files next to a downloaded index. The sink is
@@ -186,7 +210,7 @@ func (f *fromFlags) resolveIndex(idx *plugin.IndexFile, stderr io.Writer) (*targ
 		}
 		sink, cleanup = s, cl
 	}
-	return &target{job: idx.Job, run: idx.Run, open: func(ctx context.Context) (io.ReadCloser, error) {
+	return &target{open: func(ctx context.Context) (io.ReadCloser, error) {
 		rc, err := idx.OpenDir(ctx, filepath.Dir(f.from))
 		var missing *plugin.MissingFilesError
 		if !errors.As(err, &missing) {
@@ -223,7 +247,7 @@ func cmdVerify(args []string, stdout, stderr io.Writer) error {
 	}
 	note := ""
 	if want == nil {
-		note = " (no run record given: only the sink's own integrity check applied)"
+		note = " (no run record given: compare the sha256 with the one published with the backup)"
 	}
 	fmt.Fprintf(stdout, "ok: %d bytes, sha256 %s%s\n", n, sum, note)
 	return nil
@@ -245,7 +269,7 @@ func cmdRestore(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("restore", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	identity := fs.String("identity", defaultIdentity(), "age identity file (private key)")
-	out := fs.String("out", "", "output directory, must not exist (default ./<job>-<run> when --from is a file that names them)")
+	out := fs.String("out", "", "output directory, must not exist (default ./<job>-<run>)")
 	if err := f.parse(fs, args); err != nil {
 		return err
 	}
@@ -266,20 +290,15 @@ func cmdRestore(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if *out == "" {
-		// Job and run come from a file, so keep them from naming another directory.
-		name := t.job + "-" + t.run
-		if t.job == "" || t.run == "" || strings.ContainsAny(name, `/\`) || strings.HasPrefix(name, ".") {
-			return usageErr(stderr, "--out is required")
+	partial := ""
+	if *out != "" {
+		if err := absent(*out); err != nil {
+			return err
 		}
-		*out = name
-	}
-	if _, err := os.Lstat(*out); err == nil {
-		return fmt.Errorf("%s already exists", *out)
-	}
-	partial := filepath.Clean(*out) + ".partial"
-	if _, err := os.Lstat(partial); err == nil {
-		return fmt.Errorf("%s already exists (leftover of a failed restore?)", partial)
+		partial = filepath.Clean(*out) + ".partial"
+		if err := absent(partial); err != nil {
+			return fmt.Errorf("%w (leftover of a failed restore?)", err)
+		}
 	}
 	ctx, stop := signalContext()
 	defer stop()
@@ -288,7 +307,12 @@ func cmdRestore(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	defer rc.Close()
-	if err := os.Mkdir(partial, 0o700); err != nil {
+	if partial == "" { // the name is only known once the archive is open
+		partial, err = os.MkdirTemp(".", ".sealpost-restore-")
+	} else {
+		err = os.Mkdir(partial, 0o700)
+	}
+	if err != nil {
 		return err
 	}
 	ok := false
@@ -309,12 +333,37 @@ func cmdRestore(args []string, stdout, stderr io.Writer) error {
 	if want := t.want; want != nil && (want.SHA256 != hex.EncodeToString(h.Sum(nil)) || want.Bytes != cr.n) {
 		return errors.New("sealed object does not match the run record")
 	}
+	if *out == "" {
+		if *out, err = outName(res.Seal.Job, res.Seal.Run); err != nil {
+			return err
+		}
+		if err := absent(*out); err != nil {
+			return fmt.Errorf("%w: choose another directory with --out", err)
+		}
+	}
 	if err := os.Rename(partial, *out); err != nil {
 		return err
 	}
 	ok = true
 	fmt.Fprintf(stdout, "restored %d artifact(s) of %s/%s to %s\n", len(res.Seal.Artifacts), res.Seal.Job, res.Seal.Run, *out)
 	return nil
+}
+
+func absent(path string) error {
+	if _, err := os.Lstat(path); err == nil {
+		return fmt.Errorf("%s already exists", path)
+	}
+	return nil
+}
+
+// outName is the default output directory. The names come from the archive, so
+// they must not point outside the working directory.
+func outName(job, run string) (string, error) {
+	name := job + "-" + run
+	if job == "" || run == "" || strings.ContainsAny(name, `/\`) || strings.HasPrefix(name, ".") {
+		return "", fmt.Errorf("the archive has no usable job and run name (%q, %q): --out is required", job, run)
+	}
+	return name, nil
 }
 
 // defaultIdentity is ~/.config/sealpost/identity.txt (or under
