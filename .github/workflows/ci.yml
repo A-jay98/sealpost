@@ -18,3 +18,15 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
       - run: nix flake check --print-build-logs
+
+  # The restore CLI is meant to run on a Mac. The module and VM tests are
+  # Linux-only, so this checks the package, lint and the full Go test suite.
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+      - uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7 # v15
+      - run: nix flake check --print-build-logs
+      - run: nix develop -c go test ./...
+      - run: nix run . -- help
