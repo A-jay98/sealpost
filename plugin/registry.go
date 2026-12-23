@@ -1,8 +1,10 @@
 package plugin
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"sync"
@@ -21,6 +23,7 @@ var (
 	sources   = map[string]SourceFactory{}
 	sinks     = map[string]SinkFactory{}
 	reporters = map[string]ReporterFactory{}
+	indexes   = map[string]IndexParser{}
 )
 
 func register[F any](m map[string]F, kind, typ string, f F) {
@@ -50,6 +53,61 @@ func RegisterSink(typ string, f SinkFactory) { register(sinks, "sink", typ, f) }
 
 // RegisterReporter registers a reporter type. Call it from init().
 func RegisterReporter(typ string, f ReporterFactory) { register(reporters, "reporter", typ, f) }
+
+// IndexFile is a sink's index document that a person downloaded by hand. It is
+// the starting point of a restore that has no run record.
+type IndexFile struct {
+	Job, Run string
+	// Locator fetches the object through the sink the index came from.
+	Locator Locator
+	// OpenDir assembles the object from files in dir, as one verified stream,
+	// without contacting the sink. It returns a *MissingFilesError when dir
+	// does not hold everything.
+	OpenDir func(ctx context.Context, dir string) (io.ReadCloser, error)
+}
+
+// MissingFilesError lists files of a sealed object that were not found, or did
+// not match their recorded hash.
+type MissingFilesError struct {
+	Dir   string
+	Names []string
+	Total int // number of files the object consists of
+}
+
+func (e *MissingFilesError) Error() string {
+	names := e.Names
+	more := ""
+	if len(names) > 5 {
+		more = fmt.Sprintf(" and %d more", len(names)-5)
+		names = names[:5]
+	}
+	return fmt.Sprintf("%d of %d part file(s) missing from %s or damaged: %s%s", len(e.Names), e.Total, e.Dir, strings.Join(names, ", "), more)
+}
+
+// IndexParser parses an index document. It returns nil, nil for a document
+// that is not an index of its sink type.
+type IndexParser func(doc []byte) (*IndexFile, error)
+
+// RegisterIndexParser registers the index format of a sink type. It is
+// optional: only sinks that publish an index need it. Call it from init().
+func RegisterIndexParser(typ string, f IndexParser) { register(indexes, "index", typ, f) }
+
+// ParseIndex finds the sink type whose index format doc has. It returns a nil
+// index when there is none.
+func ParseIndex(doc []byte) (*IndexFile, error) {
+	mu.RLock()
+	defer mu.RUnlock()
+	for typ, f := range indexes {
+		idx, err := f(doc)
+		if err != nil {
+			return nil, fmt.Errorf("%s index: %w", typ, err)
+		}
+		if idx != nil {
+			return idx, nil
+		}
+	}
+	return nil, nil
+}
 
 // NewSource instantiates a registered source.
 func NewSource(typ, name string, cfg json.RawMessage, d Deps) (Source, error) {

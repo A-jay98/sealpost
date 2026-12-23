@@ -88,77 +88,136 @@ func (s *sinkFlags) build(stderr io.Writer) (plugin.Sink, string, func(), error)
 	return sink, typ, cleanup, nil
 }
 
-// resolve turns --from (a run record / status file, or a sink ref) into a
-// locator and, when known, the expected seal info.
-func resolve(from string, sink plugin.Sink, typ, sinkName string) (plugin.Locator, *plugin.SealInfo, error) {
-	if strings.HasSuffix(from, ".json") {
-		b, err := os.ReadFile(from)
-		if err != nil {
-			return plugin.Locator{}, nil, err
-		}
-		var rec plugin.RunRecord
-		if err := json.Unmarshal(b, &rec); err != nil || rec.Version != 1 {
-			return plugin.Locator{}, nil, fmt.Errorf("%s is not a sealpost run record", from)
-		}
-		var pick *plugin.Locator
-		for _, s := range rec.Sinks {
-			if s.Locator == nil || s.State != plugin.SinkSucceeded {
-				continue
-			}
-			if (sinkName != "" && s.Name == sinkName) || (sinkName == "" && s.Locator.Type == typ) {
-				pick = s.Locator
-				break
-			}
-		}
-		if pick == nil {
-			return plugin.Locator{}, nil, fmt.Errorf("%s has no succeeded %q sink entry", from, typ)
-		}
-		return *pick, rec.Seal, nil
-	}
-	rp, ok := sink.(plugin.RefParser)
-	if !ok {
-		return plugin.Locator{}, nil, fmt.Errorf("sink type %q cannot parse references; pass a run record with --from", typ)
-	}
-	loc, err := rp.ParseRef(from)
-	return loc, nil, err
-}
-
 type fromFlags struct {
 	sinkFlags
 	from string
 }
 
-func prepare(fs *flag.FlagSet, f *fromFlags, args []string) error {
+func (f *fromFlags) parse(fs *flag.FlagSet, args []string) error {
 	f.register(fs)
-	fs.StringVar(&f.from, "from", "", "sink reference, or a run record / status file (*.json)")
-	return parse(fs, args)
+	fs.StringVar(&f.from, "from", "", "what to fetch: a downloaded index file, a run record / status file (*.json), or a sink reference; may also be given as the first argument")
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		f.from, args = args[0], args[1:]
+	}
+	first := f.from
+	if err := parse(fs, args); err != nil {
+		return err
+	}
+	switch {
+	case fs.NArg() == 1 && f.from == "":
+		f.from = fs.Arg(0)
+	case fs.NArg() > 0, first != "" && f.from != first:
+		return usageErr(fs.Output(), "give exactly one thing to fetch")
+	}
+	if f.from == "" {
+		return usageErr(fs.Output(), "an index file, run record or --from is required")
+	}
+	return nil
+}
+
+// target is what --from points at.
+type target struct {
+	job, run string           // empty when only a sink reference is known
+	want     *plugin.SealInfo // from a run record
+	open     func(context.Context) (io.ReadCloser, error)
+}
+
+// resolve works out what --from is. cleanup is never nil.
+func (f *fromFlags) resolve(stderr io.Writer) (t *target, cleanup func(), err error) {
+	cleanup = func() {}
+	var raw []byte
+	if strings.HasSuffix(f.from, ".json") {
+		if raw, err = os.ReadFile(f.from); err != nil {
+			return nil, cleanup, err
+		}
+		idx, err := plugin.ParseIndex(raw)
+		if err != nil {
+			return nil, cleanup, fmt.Errorf("%s: %w", f.from, err)
+		}
+		if idx != nil {
+			return f.resolveIndex(idx, stderr)
+		}
+	}
+	sink, typ, cl, err := f.build(stderr)
+	if err != nil {
+		return nil, cleanup, err
+	}
+	cleanup = cl
+	if raw == nil {
+		rp, ok := sink.(plugin.RefParser)
+		if !ok {
+			return nil, cleanup, fmt.Errorf("sink type %q cannot parse references; pass a run record", typ)
+		}
+		loc, err := rp.ParseRef(f.from)
+		if err != nil {
+			return nil, cleanup, err
+		}
+		return &target{open: func(ctx context.Context) (io.ReadCloser, error) { return sink.Open(ctx, loc) }}, cleanup, nil
+	}
+	var rec plugin.RunRecord
+	if err := json.Unmarshal(raw, &rec); err != nil || rec.Version != 1 {
+		return nil, cleanup, fmt.Errorf("%s is not a sealpost run record or index file", f.from)
+	}
+	for _, s := range rec.Sinks {
+		if s.Locator == nil || s.State != plugin.SinkSucceeded {
+			continue
+		}
+		if (f.sinkName != "" && s.Name == f.sinkName) || (f.sinkName == "" && s.Locator.Type == typ) {
+			loc := *s.Locator
+			return &target{job: rec.Job, run: rec.Run, want: rec.Seal,
+				open: func(ctx context.Context) (io.ReadCloser, error) { return sink.Open(ctx, loc) }}, cleanup, nil
+		}
+	}
+	return nil, cleanup, fmt.Errorf("%s has no succeeded %q sink entry", f.from, typ)
+}
+
+// resolveIndex restores from the files next to a downloaded index. The sink is
+// only contacted when some are missing and settings for it were given.
+func (f *fromFlags) resolveIndex(idx *plugin.IndexFile, stderr io.Writer) (*target, func(), error) {
+	cleanup := func() {}
+	var sink plugin.Sink
+	if f.sinkType != "" || f.sinkName != "" || len(f.sets) > 0 {
+		if f.sinkType == "" && f.sinkName == "" {
+			f.sinkType = idx.Locator.Type
+		}
+		s, _, cl, err := f.build(stderr)
+		if err != nil {
+			return nil, cleanup, err
+		}
+		sink, cleanup = s, cl
+	}
+	return &target{job: idx.Job, run: idx.Run, open: func(ctx context.Context) (io.ReadCloser, error) {
+		rc, err := idx.OpenDir(ctx, filepath.Dir(f.from))
+		var missing *plugin.MissingFilesError
+		if !errors.As(err, &missing) {
+			return rc, err
+		}
+		if sink == nil {
+			return nil, fmt.Errorf("%w\nsave them next to the index file, or give the %s sink's settings with --set key=value to fetch them", err, idx.Locator.Type)
+		}
+		return sink.Open(ctx, idx.Locator)
+	}}, cleanup, nil
 }
 
 func cmdVerify(args []string, stdout, stderr io.Writer) error {
 	var f fromFlags
 	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	if err := prepare(fs, &f, args); err != nil {
+	if err := f.parse(fs, args); err != nil {
 		return err
 	}
-	if f.from == "" {
-		return usageErr(stderr, "--from is required")
-	}
-	sink, typ, cleanup, err := f.build(stderr)
+	t, cleanup, err := f.resolve(stderr)
+	defer cleanup()
 	if err != nil {
 		return err
 	}
-	defer cleanup()
 	ctx, stop := signalContext()
 	defer stop()
-	loc, want, err := resolve(f.from, sink, typ, f.sinkName)
+	sum, n, err := fetchHash(ctx, t)
 	if err != nil {
 		return err
 	}
-	sum, n, err := fetchHash(ctx, sink, loc)
-	if err != nil {
-		return err
-	}
+	want := t.want
 	if want != nil && (want.SHA256 != sum || want.Bytes != n) {
 		return fmt.Errorf("sealed object does not match the run record: got %d bytes sha256 %s, record has %d bytes %s", n, sum, want.Bytes, want.SHA256)
 	}
@@ -170,8 +229,8 @@ func cmdVerify(args []string, stdout, stderr io.Writer) error {
 	return nil
 }
 
-func fetchHash(ctx context.Context, sink plugin.Sink, loc plugin.Locator) (string, int64, error) {
-	rc, err := sink.Open(ctx, loc)
+func fetchHash(ctx context.Context, t *target) (string, int64, error) {
+	rc, err := t.open(ctx)
 	if err != nil {
 		return "", 0, err
 	}
@@ -185,13 +244,13 @@ func cmdRestore(args []string, stdout, stderr io.Writer) error {
 	var f fromFlags
 	fs := flag.NewFlagSet("restore", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	identity := fs.String("identity", "", "age identity file (private key)")
-	out := fs.String("out", "", "output directory (must not exist)")
-	if err := prepare(fs, &f, args); err != nil {
+	identity := fs.String("identity", defaultIdentity(), "age identity file (private key)")
+	out := fs.String("out", "", "output directory, must not exist (default ./<job>-<run> when --from is a file that names them)")
+	if err := f.parse(fs, args); err != nil {
 		return err
 	}
-	if f.from == "" || *identity == "" || *out == "" {
-		return usageErr(stderr, "--from, --identity and --out are required")
+	if *identity == "" {
+		return usageErr(stderr, "--identity is required")
 	}
 	idf, err := os.Open(*identity)
 	if err != nil {
@@ -202,6 +261,19 @@ func cmdRestore(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("identity: %w", err)
 	}
+	t, cleanup, err := f.resolve(stderr)
+	defer cleanup()
+	if err != nil {
+		return err
+	}
+	if *out == "" {
+		// Job and run come from a file, so keep them from naming another directory.
+		name := t.job + "-" + t.run
+		if t.job == "" || t.run == "" || strings.ContainsAny(name, `/\`) || strings.HasPrefix(name, ".") {
+			return usageErr(stderr, "--out is required")
+		}
+		*out = name
+	}
 	if _, err := os.Lstat(*out); err == nil {
 		return fmt.Errorf("%s already exists", *out)
 	}
@@ -209,18 +281,9 @@ func cmdRestore(args []string, stdout, stderr io.Writer) error {
 	if _, err := os.Lstat(partial); err == nil {
 		return fmt.Errorf("%s already exists (leftover of a failed restore?)", partial)
 	}
-	sink, typ, cleanup, err := f.build(stderr)
-	if err != nil {
-		return err
-	}
-	defer cleanup()
 	ctx, stop := signalContext()
 	defer stop()
-	loc, want, err := resolve(f.from, sink, typ, f.sinkName)
-	if err != nil {
-		return err
-	}
-	rc, err := sink.Open(ctx, loc)
+	rc, err := t.open(ctx)
 	if err != nil {
 		return err
 	}
@@ -243,7 +306,7 @@ func cmdRestore(args []string, stdout, stderr io.Writer) error {
 	if _, err := io.Copy(io.Discard, cr); err != nil {
 		return err
 	}
-	if want != nil && (want.SHA256 != hex.EncodeToString(h.Sum(nil)) || want.Bytes != cr.n) {
+	if want := t.want; want != nil && (want.SHA256 != hex.EncodeToString(h.Sum(nil)) || want.Bytes != cr.n) {
 		return errors.New("sealed object does not match the run record")
 	}
 	if err := os.Rename(partial, *out); err != nil {
@@ -252,6 +315,20 @@ func cmdRestore(args []string, stdout, stderr io.Writer) error {
 	ok = true
 	fmt.Fprintf(stdout, "restored %d artifact(s) of %s/%s to %s\n", len(res.Seal.Artifacts), res.Seal.Job, res.Seal.Run, *out)
 	return nil
+}
+
+// defaultIdentity is ~/.config/sealpost/identity.txt (or under
+// $XDG_CONFIG_HOME) on every OS.
+func defaultIdentity() string {
+	dir := os.Getenv("XDG_CONFIG_HOME")
+	if dir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return ""
+		}
+		dir = filepath.Join(home, ".config")
+	}
+	return filepath.Join(dir, "sealpost", "identity.txt")
 }
 
 type countReader struct {

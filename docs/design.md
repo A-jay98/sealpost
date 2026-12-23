@@ -121,6 +121,8 @@ type Checkpoint interface {
 type RefParser interface { // restore: turn a human ref (URL, key) into a Locator
     ParseRef(ref string) (Locator, error)
 }
+// A sink that publishes an index document may also call RegisterIndexParser, so a
+// hand-downloaded index can start a restore.
 type Lister interface {    // restore: discover runs (e.g. S3 prefix listing)
     List(ctx context.Context, job string) ([]Locator, error)
 }
@@ -418,6 +420,8 @@ Both use one bot client per token, with 429 `retry_after` handling and a configu
   takes the fresh `file_id`, and deletes the copy. This needs the bot to be an admin of the group
   and the group's "restrict saving content" setting off. To be checked against the live API before
   release.
+- In a private chat with the bot there is no other admin bot that could forward, and no message
+  links. If the bot is lost, save the files by hand (section 9). A revoked token is not a lost bot.
 - RefParser: accepts links to the index message, `https://t.me/c/<id>/<topic>/<msg>` or
   `https://t.me/c/<id>/<msg>`; the Bot API chat id is `-100<id>`.
 - Not in v1: deleting old messages (bots can only delete messages younger than 48 h).
@@ -447,15 +451,23 @@ Both use one bot client per token, with 429 `retry_after` handling and a configu
 ## 9. Restore
 
 ```
-sealpost restore --from <ref|record.json> --identity <age-key-file> --out <dir> [sink flags]
-sealpost verify  --from <ref|record.json> [sink flags]      # fetch + hash check, no key needed
+sealpost restore <index.json|record.json|ref> [--identity <age-key-file>] [--out <dir>] [sink flags]
+sealpost verify  <index.json|record.json|ref> [sink flags]      # fetch + hash check, no key needed
 ```
+
+- The input is the first argument or `--from`. `--identity` defaults to
+  `~/.config/sealpost/identity.txt`; `--out` defaults to `./<job>-<run>` when the input is a file.
+- **Disaster path, needs only the destination account and the identity:** save the index and part
+  files from the chat into one folder and pass the index. Parts are matched by size and sha256, not by name,
+  and the sink is never contacted. If parts are missing and sink settings are given
+  (`--set bot_token_file=./token`; the type comes from the index), the whole object is fetched
+  through the sink instead. A sink opts in with `plugin.RegisterIndexParser`.
 
 - Works without the shipping host: the sink is built generically from `--sink <type>` plus
   `--set key=value` settings (the same keys as in config, so `--set bot_token_file=./token`), or
   from `--config <file> --sink-name <name>`. No plugin-specific flags, so new sinks need no CLI
-  changes. `--from` is a sink ref (e.g. a Telegram message link) or a run record / status file,
-  which already contains the locator.
+  changes. A sink ref is e.g. a Telegram message link; a run record / status file
+  already contains the locator.
 - Flow: `Sink.Open` (per-part and total sha256 verified) → age decrypt (authenticated, detects
   truncation) → zstd → tar extract into `<out>.partial/` → verify every artifact against
   `sealpost/seal.json` → rename to `<out>`. Any mismatch deletes the partial output and exits non-zero.

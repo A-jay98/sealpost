@@ -108,6 +108,9 @@ type locData struct {
 	TopicID        int64  `json:"topic_id"`
 	IndexMessageID int64  `json:"index_message_id"`
 	IndexFileID    string `json:"index_file_id"`
+	// Index is set when the index was downloaded by hand (see index.go), so
+	// there is no index message to fetch. Never stored in a run record.
+	Index *indexDoc `json:"index,omitempty"`
 }
 
 // checkpoint is what Put persists after every sent part.
@@ -144,7 +147,7 @@ func (s *Sink) Put(ctx context.Context, obj plugin.Object, cp plugin.Checkpoint)
 		st = checkpoint{SHA256: want, PartBytes: s.set.PartBytes, ChatID: s.set.ChatID} // different object or layout: start over
 	}
 	if st.IndexMsg != 0 {
-		return locator(locData{s.set.ChatID, st.TopicID, st.IndexMsg, st.IndexFile}), nil
+		return locator(locData{ChatID: s.set.ChatID, TopicID: st.TopicID, IndexMessageID: st.IndexMsg, IndexFileID: st.IndexFile}), nil
 	}
 	if st.TopicID == 0 {
 		t, err := s.topicFor(ctx, obj.Job)
@@ -169,7 +172,7 @@ func (s *Sink) Put(ctx context.Context, obj plugin.Object, cp plugin.Checkpoint)
 		sum := sha256.Sum256(data)
 		msg, err := s.cl.SendDocument(ctx, tg.SendDocumentParams{
 			ChatID: s.set.ChatID, ThreadID: st.TopicID, Silent: true, Data: data,
-			Filename: fmt.Sprintf("%s-%s.part%04dof%04d", obj.Job, obj.Run, i+1, n),
+			Filename: partName(obj.Job, obj.Run, i+1, n),
 		})
 		if err != nil {
 			return plugin.Locator{}, fmt.Errorf("send part %d/%d: %w", i+1, n, err)
@@ -202,7 +205,7 @@ func (s *Sink) Put(ctx context.Context, obj plugin.Object, cp plugin.Checkpoint)
 	if err := cp.Save(&st); err != nil {
 		return plugin.Locator{}, err
 	}
-	return locator(locData{s.set.ChatID, st.TopicID, st.IndexMsg, st.IndexFile}), nil
+	return locator(locData{ChatID: s.set.ChatID, TopicID: st.TopicID, IndexMessageID: st.IndexMsg, IndexFileID: st.IndexFile}), nil
 }
 
 func caption(obj plugin.Object, parts int) string {
@@ -214,6 +217,7 @@ func caption(obj plugin.Object, parts int) string {
 	if sm.Version != "" {
 		c += "\nsealpost " + sm.Version
 	}
+	c += "\n\nTo restore: save this file and its parts to one folder, then run\nsealpost restore <this file>\nhttps://github.com/a-jay98/sealpost#restore"
 	return c
 }
 
@@ -293,22 +297,27 @@ func (s *Sink) Open(ctx context.Context, loc plugin.Locator) (io.ReadCloser, err
 		return nil, fmt.Errorf("locator type %q is not a telegram locator", loc.Type)
 	}
 	var l locData
-	if err := json.Unmarshal(loc.Data, &l); err != nil || l.ChatID == 0 || l.IndexMessageID == 0 {
+	if err := json.Unmarshal(loc.Data, &l); err != nil || l.ChatID == 0 || (l.IndexMessageID == 0 && l.Index == nil) {
 		return nil, errors.New("bad telegram locator")
 	}
-	raw, err := s.fetch(ctx, l.ChatID, l.IndexMessageID, l.IndexFileID, maxIndexBytes)
-	if err != nil {
-		return nil, fmt.Errorf("fetch index: %w", err)
+	doc := l.Index
+	if doc == nil {
+		raw, err := s.fetch(ctx, l.ChatID, l.IndexMessageID, l.IndexFileID, maxIndexBytes)
+		if err != nil {
+			return nil, fmt.Errorf("fetch index: %w", err)
+		}
+		doc = &indexDoc{}
+		if err := json.Unmarshal(raw, doc); err != nil {
+			return nil, fmt.Errorf("bad index document: %w", err)
+		}
 	}
-	var doc indexDoc
-	if err := json.Unmarshal(raw, &doc); err != nil {
+	sum, err := validateIndex(doc, l)
+	if err != nil {
 		return nil, fmt.Errorf("bad index document: %w", err)
 	}
-	sum, err := validateIndex(&doc, l)
-	if err != nil {
-		return nil, fmt.Errorf("bad index document: %w", err)
-	}
-	pr := &partReader{ctx: ctx, s: s, doc: &doc}
+	pr := &partReader{doc: doc, open: func(p indexPart) (io.ReadCloser, error) {
+		return s.open(ctx, doc.ChatID, p.MessageID, p.FileID)
+	}}
 	return plugin.VerifiedReader(pr, doc.Sealed.Bytes, sum), nil
 }
 
@@ -388,7 +397,7 @@ func (s *Sink) open(ctx context.Context, chatID, msgID int64, fileID string) (io
 func (s *Sink) recover(ctx context.Context, chatID, msgID int64) (*tg.File, error) {
 	fw, err := s.cl.ForwardMessage(ctx, chatID, 0, chatID, msgID, true)
 	if err != nil {
-		return nil, fmt.Errorf("file_id not usable and forwarding message %d failed (bot must be a group admin and the group must allow saving content): %w", msgID, err)
+		return nil, fmt.Errorf("file_id not usable and forwarding message %d failed (bot must be a group admin and the group must allow saving content; without the original bot, download the index and part files by hand and restore from those): %w", msgID, err)
 	}
 	defer func() {
 		if derr := s.cl.DeleteMessage(context.WithoutCancel(ctx), chatID, fw.MessageID); derr != nil {
@@ -404,8 +413,7 @@ func (s *Sink) recover(ctx context.Context, chatID, msgID int64) (*tg.File, erro
 // partReader streams the parts one after another, verifying each part's size
 // and sha256 as it ends.
 type partReader struct {
-	ctx  context.Context
-	s    *Sink
+	open func(indexPart) (io.ReadCloser, error)
 	doc  *indexDoc
 	next int
 	cur  io.ReadCloser
@@ -423,7 +431,7 @@ func (r *partReader) Read(p []byte) (int, error) {
 				return 0, io.EOF
 			}
 			part := r.doc.Parts[r.next]
-			rc, err := r.s.open(r.ctx, r.doc.ChatID, part.MessageID, part.FileID)
+			rc, err := r.open(part)
 			if err != nil {
 				return 0, fmt.Errorf("part %d: %w", part.N, err)
 			}

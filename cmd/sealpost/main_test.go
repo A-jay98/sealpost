@@ -167,3 +167,123 @@ func TestTelegramEndToEnd(t *testing.T) {
 		}
 	}
 }
+
+// TestRestoreFromDownload restores with the shipping host gone: only files
+// saved from the chat, the identity and (optionally) the bot token are used.
+func TestRestoreFromDownload(t *testing.T) {
+	fake := telegramtest.New()
+	defer fake.Close()
+	dir := t.TempDir()
+	id, _ := age.GenerateX25519Identity()
+	tok := filepath.Join(dir, "token")
+	os.WriteFile(tok, []byte("42:abc\n"), 0o600)
+	cfg := filepath.Join(dir, "config.json")
+	// A positive chat id: a private chat with the bot has no message links.
+	os.WriteFile(cfg, []byte(fmt.Sprintf(`{"version":1,"state_dir":"%[1]s/state","spool_dir":"%[1]s/spool",
+	  "sinks":{"tg":{"type":"telegram","settings":{"bot_token_file":%[3]q,"chat_id":4242,"api_url":%[4]q,"part_bytes":400}}},
+	  "jobs":{"app":{"recipients":["%[2]s"],"sinks":["tg"]}}}`, dir, id.Recipient(), tok, fake.URL())), 0o600)
+	if c, o := sp(t, "produce", "--config", cfg, "--run", "r1", "app", "--", "sh", "-c", `head -c 1000 /dev/urandom > "$SEALPOST_OUT/big"`); c != 0 {
+		t.Fatal(o)
+	}
+	want, err := os.ReadFile(filepath.Join(dir, "spool", "app", "ready", "r1", "big"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, o := sp(t, "ship", "--config", cfg, "--job", "app"); c != 0 {
+		t.Fatal(o)
+	}
+	for _, d := range []string{"state", "spool"} {
+		os.RemoveAll(filepath.Join(dir, d))
+	}
+
+	// The key is in its default place, and the restore lands in the working directory.
+	conf := filepath.Join(dir, "conf")
+	os.MkdirAll(filepath.Join(conf, "sealpost"), 0o700)
+	os.WriteFile(filepath.Join(conf, "sealpost", "identity.txt"), []byte(id.String()+"\n"), 0o600)
+	t.Setenv("XDG_CONFIG_HOME", conf)
+
+	live := fake.Live()
+	parts, index := live[:len(live)-1], live[len(live)-1]
+	if len(parts) < 3 {
+		t.Fatalf("want several parts, got %d", len(parts))
+	}
+	if !strings.Contains(index.Caption, "sealpost restore") {
+		t.Errorf("caption has no restore hint: %q", index.Caption)
+	}
+	save := func(t *testing.T, name string, data []byte) string {
+		t.Helper()
+		p := filepath.Join(dir, t.Name(), name)
+		os.MkdirAll(filepath.Dir(p), 0o700)
+		if err := os.WriteFile(p, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	check := func(t *testing.T, args ...string) {
+		t.Helper()
+		t.Chdir(t.TempDir())
+		if c, o := sp(t, append([]string{"verify"}, args...)...); c != 0 || !strings.Contains(o, "ok:") {
+			t.Fatal(c, o)
+		}
+		if c, o := sp(t, append([]string{"restore"}, args...)...); c != 0 {
+			t.Fatal(o)
+		}
+		if b, _ := os.ReadFile(filepath.Join("app-r1", "big")); !bytes.Equal(b, want) {
+			t.Error("restored content differs")
+		}
+	}
+
+	t.Run("files only, renamed", func(t *testing.T) {
+		calls := fake.Count("getFile")
+		for i, p := range parts {
+			save(t, fmt.Sprintf("download (%d)", i), p.Data)
+		}
+		save(t, "unrelated", make([]byte, 400)) // same size as a part
+		check(t, save(t, "app-r1.index (1).json", index.Data))
+		if fake.Count("getFile") != calls {
+			t.Error("the bot API was used")
+		}
+	})
+	t.Run("index and token", func(t *testing.T) {
+		check(t, save(t, "i.json", index.Data), "--set", "bot_token_file="+tok, "--set", "api_url="+fake.URL())
+	})
+	t.Run("missing and damaged parts", func(t *testing.T) {
+		i := save(t, "i.json", index.Data)
+		for n, p := range parts[1:] {
+			b := append([]byte(nil), p.Data...)
+			if n == 0 {
+				b[0] ^= 1
+			}
+			save(t, p.Name, b)
+		}
+		t.Chdir(t.TempDir())
+		c, o := sp(t, "restore", i)
+		if c != 1 || !strings.Contains(o, parts[0].Name) || !strings.Contains(o, parts[1].Name) || strings.Contains(o, parts[2].Name) {
+			t.Error(c, o)
+		}
+		if e, _ := os.ReadDir("."); len(e) != 0 {
+			t.Error("output left behind")
+		}
+	})
+	t.Run("unsafe run name", func(t *testing.T) {
+		b := bytes.Replace(index.Data, []byte(`"run": "r1"`), []byte(`"run": "../../x"`), 1)
+		if bytes.Equal(b, index.Data) {
+			t.Fatal("index not changed")
+		}
+		if c, o := sp(t, "restore", save(t, "i.json", b)); c != 2 || !strings.Contains(o, "--out is required") {
+			t.Error(c, o)
+		}
+	})
+	t.Run("arguments", func(t *testing.T) {
+		i := save(t, "i.json", index.Data)
+		if c, _ := sp(t, "restore", i, "other.json"); c != 2 {
+			t.Error("two inputs accepted")
+		}
+		if c, _ := sp(t, "restore", i, "--from", "other.json"); c != 2 {
+			t.Error("positional and --from accepted")
+		}
+		if c, o := sp(t, "restore", save(t, "bad.json", []byte(`{"chat_id":1,"parts":[]}`))); c != 1 || !strings.Contains(o, "telegram index") {
+			t.Error(c, o)
+		}
+	})
+}
