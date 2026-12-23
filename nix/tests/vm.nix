@@ -89,6 +89,7 @@ pkgs.testers.runNixOSTest {
 
     # Producer can read the status but not change it, and cannot see private paths.
     machine.succeed("su example -s /bin/sh -c 'jq -e .state ${spool}/status/latest.json'")
+    machine.succeed("su example -s /bin/sh -c 'jq -e .state ${spool}/status/runs/*.json'")
     machine.fail("su example -s /bin/sh -c 'echo x >> ${spool}/status/latest.json'")
     machine.fail("su example -s /bin/sh -c 'touch ${spool}/status/new'")
     machine.fail("su example -s /bin/sh -c 'ls ${spool}/work'")
