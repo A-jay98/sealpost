@@ -23,20 +23,19 @@ machine that made the backup is not needed, and neither is the bot.
 2. Run:
 
    ```sh
-   nix run github:a-jay98/sealpost -- restore ~/Downloads/app-RUN.age
+   nix run github:a-jay98/sealpost -- restore --identity KEY_FILE ~/Downloads/app-RUN.age
    ```
 
-The key is read from `~/.config/sealpost/identity.txt` (or `--identity FILE`),
-and the result goes to `./<job>-<run>` (or `--out DIR`). Every restored file is
-checked against its recorded hash.
+`KEY_FILE` is your age private key. The result goes to `./<job>-<run>` (or
+`--out DIR`). Every restored file is checked against its recorded hash.
 
 A backup over 49 MB doesn't fit in one bot message, so it arrives as
 `.partNNNNofNNNN` files and an `.index.json`. Save them all to one folder and
-restore the `.index.json`. With many parts, save only the index and add
+pass the `.index.json` instead. With many parts, save only the index and add
 `--set bot_token_file=./token` to download the rest through the bot that sent
 them.
 
-`sealpost verify` takes the same input and needs no key. For an `.age` file it
+`sealpost verify` takes the same input but no key. For an `.age` file it
 prints the sha256 to compare with the one in the message.
 
 ### Without sealpost

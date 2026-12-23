@@ -95,19 +95,24 @@ type fromFlags struct {
 
 func (f *fromFlags) parse(fs *flag.FlagSet, args []string) error {
 	f.register(fs)
-	fs.StringVar(&f.from, "from", "", "what to fetch: a downloaded backup or index file, a run record / status file (*.json), or a sink reference; may also be given as the first argument")
-	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-		f.from, args = args[0], args[1:]
+	fs.StringVar(&f.from, "from", "", "what to fetch: a downloaded backup or index file, a run record / status file (*.json), or a sink reference; may also be given without the flag")
+	// The flag package stops at the first argument, so parse on after it: the
+	// file may stand anywhere among the flags.
+	var files []string
+	for {
+		if err := parse(fs, args); err != nil {
+			return err
+		}
+		if fs.NArg() == 0 {
+			break
+		}
+		files, args = append(files, fs.Arg(0)), fs.Args()[1:]
 	}
-	first := f.from
-	if err := parse(fs, args); err != nil {
-		return err
-	}
-	switch {
-	case fs.NArg() == 1 && f.from == "":
-		f.from = fs.Arg(0)
-	case fs.NArg() > 0, first != "" && f.from != first:
+	if len(files) > 1 || (len(files) == 1 && f.from != "") {
 		return usageErr(fs.Output(), "give exactly one thing to fetch")
+	}
+	if len(files) == 1 {
+		f.from = files[0]
 	}
 	if f.from == "" {
 		return usageErr(fs.Output(), "a backup file, index file, run record or --from is required")
@@ -268,7 +273,7 @@ func cmdRestore(args []string, stdout, stderr io.Writer) error {
 	var f fromFlags
 	fs := flag.NewFlagSet("restore", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	identity := fs.String("identity", defaultIdentity(), "age identity file (private key)")
+	identity := fs.String("identity", "", "age identity file (private key), required")
 	out := fs.String("out", "", "output directory, must not exist (default ./<job>-<run>)")
 	if err := f.parse(fs, args); err != nil {
 		return err
@@ -364,20 +369,6 @@ func outName(job, run string) (string, error) {
 		return "", fmt.Errorf("the archive has no usable job and run name (%q, %q): --out is required", job, run)
 	}
 	return name, nil
-}
-
-// defaultIdentity is ~/.config/sealpost/identity.txt (or under
-// $XDG_CONFIG_HOME) on every OS.
-func defaultIdentity() string {
-	dir := os.Getenv("XDG_CONFIG_HOME")
-	if dir == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return ""
-		}
-		dir = filepath.Join(home, ".config")
-	}
-	return filepath.Join(dir, "sealpost", "identity.txt")
 }
 
 type countReader struct {
