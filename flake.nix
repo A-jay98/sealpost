@@ -14,8 +14,15 @@
           pname = "sealpost";
           version = "0.0.0-pre";
           src = ./.;
-          vendorHash = "sha256-5YhQl/wmRvL4lJ9Ar1DWVzHraIURdP+5OzFPRKvrLPo=";
+          vendorHash = "sha256-mD0iWO2nMQ8kNYnBRTmo+PPcxCXyKDcurKA9FtuNTf0=";
           subPackages = [ "cmd/sealpost" ];
+          nativeBuildInputs = [ pkgs.installShellFiles ];
+          postInstall = pkgs.lib.optionalString (pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform) ''
+            installShellCompletion --cmd sealpost \
+              --bash <($out/bin/sealpost completion bash) \
+              --fish <($out/bin/sealpost completion fish) \
+              --zsh <($out/bin/sealpost completion zsh)
+          '';
           meta = {
             description = "Seal artifacts and post them anywhere";
             license = pkgs.lib.licenses.agpl3Only;
@@ -40,6 +47,7 @@
           fakebot = sealpost.overrideAttrs (_: {
             pname = "sealpost-fakebot";
             subPackages = [ "internal/telegramtest/cmd/fakebot" ];
+            postInstall = "";
             doCheck = false;
           });
           linux = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux;

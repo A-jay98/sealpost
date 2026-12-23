@@ -19,7 +19,7 @@ func TestRun(t *testing.T) {
 		code     int
 		contains string
 	}{
-		{nil, 2, "usage:"},
+		{nil, 2, "Usage:"},
 		{[]string{"help"}, 0, "ship"},
 		{[]string{"bogus"}, 2, "unknown command"},
 		{[]string{"ship"}, 2, "--job or --all"},
@@ -27,7 +27,16 @@ func TestRun(t *testing.T) {
 		{[]string{"restore"}, 2, "required"},
 		{[]string{"verify"}, 2, "required"},
 		{[]string{"produce", "--config", "x", "job"}, 2, "usage: sealpost produce"},
+		{[]string{"produce", "--config", "x", "job", "true"}, 2, "usage: sealpost produce"},
+		{[]string{"produce", "--config", "x", "--", "job", "true"}, 2, "usage: sealpost produce"},
+		{[]string{"produce", "--config", "x", "job", "--"}, 2, "usage: sealpost produce"},
 		{[]string{"serve"}, 2, "--config"},
+		{[]string{"ship", "--job", "", "--config", "x"}, 2, "--job or --all"},
+		{[]string{"ship", "--job", "x", "--all"}, 2, "--job or --all"},
+		{[]string{"ship", "--bogus"}, 2, "unknown flag"},
+		{[]string{"retry", "job"}, 2, "usage: sealpost retry"},
+		{[]string{"ship", "--all", "--config", "/nonexistent"}, 1, "no such file"},
+		{[]string{"restore", "--help"}, 0, "--identity"},
 	}
 	for _, tc := range tests {
 		var out, errb bytes.Buffer
@@ -264,7 +273,7 @@ func TestRestoreFromDownload(t *testing.T) {
 	})
 	t.Run("arguments", func(t *testing.T) {
 		i := save(t, "i.json", index.Data)
-		if c, o := sp(t, "restore", i); c != 2 || !strings.Contains(o, "--identity is required") {
+		if c, o := sp(t, "restore", i); c != 2 || !strings.Contains(o, `"identity" not set`) {
 			t.Error(c, o)
 		}
 		if c, _ := sp(t, "restore", "--identity", idFile, i, "other.json"); c != 2 {

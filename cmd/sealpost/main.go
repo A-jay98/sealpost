@@ -3,65 +3,69 @@ package main
 
 import (
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"os"
+
+	"github.com/spf13/cobra"
 )
 
-var errUsage = errors.New("usage error")
+// usageError is a mistake in the command line that only the command itself can
+// detect.
+type usageError string
 
-type command struct {
-	name string
-	desc string
-	run  func(args []string, stdout, stderr io.Writer) error
-}
+func (e usageError) Error() string { return string(e) }
 
-var commands = []command{
-	{"ship", "seal pending runs and post them to the configured sinks", cmdShip},
-	{"produce", "run a command that writes a run into a job's spool", cmdProduce},
-	{"retry", "give a finally failed run another round of attempts", cmdRetry},
-	{"restore", "fetch, decrypt and unpack a sealed run", cmdRestore},
-	{"verify", "fetch a sealed run and check its hashes (no key needed)", cmdVerify},
-	{"serve", "run the interactive status/control listener", cmdServe},
-}
+// runError is a failure of a command that was called correctly.
+type runError struct{ error }
 
-func usage(w io.Writer) {
-	fmt.Fprintln(w, "usage: sealpost <command> [flags]")
-	fmt.Fprintln(w, "\ncommands:")
-	for _, c := range commands {
-		fmt.Fprintf(w, "  %-8s %s\n", c.name, c.desc)
+func (e runError) Unwrap() error { return e.error }
+
+// runE marks what fails while a command runs as a runError. All other errors
+// come from cobra rejecting the flags or arguments, which exits with 2.
+func runE(f func(cmd *cobra.Command, args []string) error) func(*cobra.Command, []string) error {
+	return func(cmd *cobra.Command, args []string) error {
+		err := f(cmd, args)
+		var usage usageError
+		if err == nil || errors.As(err, &usage) {
+			return err
+		}
+		return runError{err}
 	}
 }
 
+func newRoot() *cobra.Command {
+	root := &cobra.Command{
+		Use:           "sealpost <command>",
+		Short:         "Seal artifacts and post them anywhere",
+		SilenceErrors: true, // run prints them
+		SilenceUsage:  true,
+	}
+	root.AddCommand(newShip(), newProduce(), newRetry(), newRestore(), newVerify(), newServe())
+	return root
+}
+
+// run returns the exit code: 1 for a failure, 2 for wrong usage.
 func run(args []string, stdout, stderr io.Writer) int {
+	root := newRoot()
+	root.SetOut(stdout)
+	root.SetErr(stderr)
 	if len(args) == 0 {
-		usage(stderr)
+		root.SetOut(stderr)
+		_ = root.Help()
 		return 2
 	}
-	switch args[0] {
-	case "-h", "-help", "--help", "help":
-		usage(stdout)
+	root.SetArgs(args)
+	cmd, err := root.ExecuteC()
+	if err == nil {
 		return 0
 	}
-	for _, c := range commands {
-		if c.name != args[0] {
-			continue
-		}
-		if err := c.run(args[1:], stdout, stderr); err != nil {
-			if errors.Is(err, errUsage) {
-				return 2
-			}
-			if errors.Is(err, flag.ErrHelp) {
-				return 0
-			}
-			fmt.Fprintln(stderr, "sealpost:", err)
-			return 1
-		}
-		return 0
+	fmt.Fprintln(stderr, "sealpost:", err)
+	var failed runError
+	if errors.As(err, &failed) {
+		return 1
 	}
-	fmt.Fprintf(stderr, "sealpost: unknown command %q\n\n", args[0])
-	usage(stderr)
+	fmt.Fprintf(stderr, "usage: %s\nRun '%s --help' for details.\n", cmd.UseLine(), cmd.CommandPath())
 	return 2
 }
 
