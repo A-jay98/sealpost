@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -14,27 +13,24 @@ import (
 	"strings"
 
 	"filippo.io/age"
+	"github.com/spf13/cobra"
 
 	"github.com/a-jay98/sealpost/internal/config"
 	"github.com/a-jay98/sealpost/internal/seal"
 	"github.com/a-jay98/sealpost/plugin"
 )
 
-type multiFlag []string
-
-func (m *multiFlag) String() string     { return strings.Join(*m, ",") }
-func (m *multiFlag) Set(v string) error { *m = append(*m, v); return nil }
-
 type sinkFlags struct {
 	config, sinkName, sinkType string
-	sets                       multiFlag
+	sets                       []string
 }
 
-func (s *sinkFlags) register(fs *flag.FlagSet) {
+func (s *sinkFlags) register(cmd *cobra.Command) {
+	fs := cmd.Flags()
 	fs.StringVar(&s.config, "config", os.Getenv("SEALPOST_CONFIG"), "config file to take the sink from (with --sink-name)")
 	fs.StringVar(&s.sinkName, "sink-name", "", "name of a sink in --config")
 	fs.StringVar(&s.sinkType, "sink", "", "sink type, built from --set settings (no config needed)")
-	fs.Var(&s.sets, "set", "sink setting key=value (repeatable; a value that parses as non-string JSON such as 123 or true is typed, write \"123\" with quotes to force a string)")
+	fs.StringArrayVar(&s.sets, "set", nil, "sink setting key=value (repeatable; a value that parses as non-string JSON such as 123 or true is typed, write \"123\" with quotes to force a string)")
 }
 
 // build instantiates the sink. The returned cleanup removes its temp state.
@@ -93,29 +89,21 @@ type fromFlags struct {
 	from string
 }
 
-func (f *fromFlags) parse(fs *flag.FlagSet, args []string) error {
-	f.register(fs)
-	fs.StringVar(&f.from, "from", "", "what to fetch: a downloaded backup or index file, a run record / status file (*.json), or a sink reference; may also be given without the flag")
-	// The flag package stops at the first argument, so parse on after it: the
-	// file may stand anywhere among the flags.
-	var files []string
-	for {
-		if err := parse(fs, args); err != nil {
-			return err
-		}
-		if fs.NArg() == 0 {
-			break
-		}
-		files, args = append(files, fs.Arg(0)), fs.Args()[1:]
+func (f *fromFlags) register(cmd *cobra.Command) {
+	f.sinkFlags.register(cmd)
+	cmd.Flags().StringVar(&f.from, "from", "", "what to fetch: a downloaded backup or index file, a run record / status file (*.json), or a sink reference; may also be given without the flag")
+}
+
+// args takes what to fetch from the argument or from --from.
+func (f *fromFlags) args(_ *cobra.Command, args []string) error {
+	if len(args) > 1 || (len(args) == 1 && f.from != "") {
+		return usageError("give exactly one thing to fetch")
 	}
-	if len(files) > 1 || (len(files) == 1 && f.from != "") {
-		return usageErr(fs.Output(), "give exactly one thing to fetch")
-	}
-	if len(files) == 1 {
-		f.from = files[0]
+	if len(args) == 1 {
+		f.from = args[0]
 	}
 	if f.from == "" {
-		return usageErr(fs.Output(), "a backup file, index file, run record or --from is required")
+		return usageError("a backup file, index file, run record or --from is required")
 	}
 	return nil
 }
@@ -228,13 +216,21 @@ func (f *fromFlags) resolveIndex(idx *plugin.IndexFile, stderr io.Writer) (*targ
 	}}, cleanup, nil
 }
 
-func cmdVerify(args []string, stdout, stderr io.Writer) error {
+func newVerify() *cobra.Command {
 	var f fromFlags
-	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	if err := f.parse(fs, args); err != nil {
-		return err
+	cmd := &cobra.Command{
+		Use:   "verify [flags] <file or reference>",
+		Short: "Fetch a sealed run and check its hashes (no key needed)",
+		Args:  f.args,
+		RunE: runE(func(cmd *cobra.Command, _ []string) error {
+			return verify(&f, cmd.OutOrStdout(), cmd.ErrOrStderr())
+		}),
 	}
+	f.register(cmd)
+	return cmd
+}
+
+func verify(f *fromFlags, stdout, stderr io.Writer) error {
 	t, cleanup, err := f.resolve(stderr)
 	defer cleanup()
 	if err != nil {
@@ -269,19 +265,29 @@ func fetchHash(ctx context.Context, t *target) (string, int64, error) {
 	return hex.EncodeToString(h.Sum(nil)), n, err
 }
 
-func cmdRestore(args []string, stdout, stderr io.Writer) error {
+func newRestore() *cobra.Command {
 	var f fromFlags
-	fs := flag.NewFlagSet("restore", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	identity := fs.String("identity", "", "age identity file (private key), required")
-	out := fs.String("out", "", "output directory, must not exist (default ./<job>-<run>)")
-	if err := f.parse(fs, args); err != nil {
-		return err
+	var identity, out string
+	cmd := &cobra.Command{
+		Use:   "restore [flags] --identity KEY_FILE <file or reference>",
+		Short: "Fetch, decrypt and unpack a sealed run",
+		Args:  f.args,
+		RunE: runE(func(cmd *cobra.Command, _ []string) error {
+			if identity == "" { // given, but empty
+				return usageError("--identity is required")
+			}
+			return restore(&f, identity, out, cmd.OutOrStdout(), cmd.ErrOrStderr())
+		}),
 	}
-	if *identity == "" {
-		return usageErr(stderr, "--identity is required")
-	}
-	idf, err := os.Open(*identity)
+	f.register(cmd)
+	cmd.Flags().StringVar(&identity, "identity", "", "age identity file (private key), required")
+	cmd.Flags().StringVar(&out, "out", "", "output directory, must not exist (default ./<job>-<run>)")
+	_ = cmd.MarkFlagRequired("identity") // fails only for an undefined flag
+	return cmd
+}
+
+func restore(f *fromFlags, identity, out string, stdout, stderr io.Writer) error {
+	idf, err := os.Open(identity)
 	if err != nil {
 		return err
 	}
@@ -296,11 +302,11 @@ func cmdRestore(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	partial := ""
-	if *out != "" {
-		if err := absent(*out); err != nil {
+	if out != "" {
+		if err := absent(out); err != nil {
 			return err
 		}
-		partial = filepath.Clean(*out) + ".partial"
+		partial = filepath.Clean(out) + ".partial"
 		if err := absent(partial); err != nil {
 			return fmt.Errorf("%w (leftover of a failed restore?)", err)
 		}
@@ -338,19 +344,19 @@ func cmdRestore(args []string, stdout, stderr io.Writer) error {
 	if want := t.want; want != nil && (want.SHA256 != hex.EncodeToString(h.Sum(nil)) || want.Bytes != cr.n) {
 		return errors.New("sealed object does not match the run record")
 	}
-	if *out == "" {
-		if *out, err = outName(res.Seal.Job, res.Seal.Run); err != nil {
+	if out == "" {
+		if out, err = outName(res.Seal.Job, res.Seal.Run); err != nil {
 			return err
 		}
-		if err := absent(*out); err != nil {
+		if err := absent(out); err != nil {
 			return fmt.Errorf("%w: choose another directory with --out", err)
 		}
 	}
-	if err := os.Rename(partial, *out); err != nil {
+	if err := os.Rename(partial, out); err != nil {
 		return err
 	}
 	ok = true
-	fmt.Fprintf(stdout, "restored %d artifact(s) of %s/%s to %s\n", len(res.Seal.Artifacts), res.Seal.Job, res.Seal.Run, *out)
+	fmt.Fprintf(stdout, "restored %d artifact(s) of %s/%s to %s\n", len(res.Seal.Artifacts), res.Seal.Job, res.Seal.Run, out)
 	return nil
 }
 

@@ -1,20 +1,24 @@
 package main
 
-import (
-	"io"
-)
+import "github.com/spf13/cobra"
 
-func cmdServe(args []string, stdout, stderr io.Writer) error {
-	fs, cfgPath := newFlags("serve", stderr)
-	if err := parse(fs, args); err != nil {
-		return err
+func newServe() *cobra.Command {
+	var cfgPath string
+	cmd := &cobra.Command{
+		Use:   "serve",
+		Short: "Run the interactive status/control listener",
+		Args:  cobra.NoArgs,
+		RunE: runE(func(cmd *cobra.Command, _ []string) error {
+			c, _, err := openCore(cfgPath, cmd.ErrOrStderr())
+			if err != nil {
+				return err
+			}
+			defer func() { _ = c.Close() }()
+			ctx, stop := signalContext()
+			defer stop()
+			return c.Serve(ctx)
+		}),
 	}
-	c, _, err := openCore(*cfgPath, stderr)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = c.Close() }()
-	ctx, stop := signalContext()
-	defer stop()
-	return c.Serve(ctx)
+	configFlag(cmd, &cfgPath)
+	return cmd
 }
