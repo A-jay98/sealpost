@@ -156,41 +156,49 @@ type SendDocumentParams struct {
 	ChatID   int64
 	ThreadID int64 // 0: General / no topic
 	Filename string
-	Data     []byte
+	Body     io.ReaderAt // streamed, and read again on a retry
+	Size     int64
 	Caption  string
 	Silent   bool
 }
 
 // Calls --------------------------------------------------------------------
 
-// SendDocument uploads a file.
+// SendDocument uploads a file, streaming it: a local Bot API server takes up
+// to 2000 MB, too much to hold in memory.
 func (c *Client) SendDocument(ctx context.Context, p SendDocumentParams) (*Message, error) {
+	var buf bytes.Buffer
+	w := multipart.NewWriter(&buf)
+	_ = w.WriteField("chat_id", strconv.FormatInt(p.ChatID, 10))
+	if p.ThreadID != 0 {
+		_ = w.WriteField("message_thread_id", strconv.FormatInt(p.ThreadID, 10))
+	}
+	if p.Silent {
+		_ = w.WriteField("disable_notification", "true")
+	}
+	if p.Caption != "" {
+		_ = w.WriteField("caption", p.Caption)
+	}
+	h := textproto.MIMEHeader{}
+	h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="document"; filename=%q`, p.Filename))
+	h.Set("Content-Type", "application/octet-stream")
+	if _, err := w.CreatePart(h); err != nil {
+		return nil, err
+	}
+	// The file goes between what is written so far and the closing boundary.
+	split := buf.Len()
+	if err := w.Close(); err != nil {
+		return nil, err
+	}
+	head, tail := buf.Bytes()[:split], buf.Bytes()[split:]
+
 	var m Message
-	err := c.call(ctx, "sendDocument", uploadTimeout, func() (io.Reader, string, error) {
-		var buf bytes.Buffer
-		w := multipart.NewWriter(&buf)
-		_ = w.WriteField("chat_id", strconv.FormatInt(p.ChatID, 10))
-		if p.ThreadID != 0 {
-			_ = w.WriteField("message_thread_id", strconv.FormatInt(p.ThreadID, 10))
+	err := c.call(ctx, "sendDocument", uploadTimeout(p.Size), func() request {
+		return request{
+			body:        io.MultiReader(bytes.NewReader(head), io.NewSectionReader(p.Body, 0, p.Size), bytes.NewReader(tail)),
+			size:        int64(buf.Len()) + p.Size,
+			contentType: w.FormDataContentType(),
 		}
-		if p.Silent {
-			_ = w.WriteField("disable_notification", "true")
-		}
-		if p.Caption != "" {
-			_ = w.WriteField("caption", p.Caption)
-		}
-		h := textproto.MIMEHeader{}
-		h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="document"; filename=%q`, p.Filename))
-		h.Set("Content-Type", "application/octet-stream")
-		part, err := w.CreatePart(h)
-		if err != nil {
-			return nil, "", err
-		}
-		_, _ = part.Write(p.Data)
-		if err := w.Close(); err != nil {
-			return nil, "", err
-		}
-		return &buf, w.FormDataContentType(), nil
 	}, &m)
 	if err != nil {
 		return nil, err
@@ -212,7 +220,12 @@ func (c *Client) GetFile(ctx context.Context, fileID string) (*File, error) {
 
 // Download streams a file by the path getFile returned. The caller closes it.
 func (c *Client) Download(ctx context.Context, filePath string) (io.ReadCloser, error) {
-	u := c.base + "/file/bot" + c.token + "/" + strings.TrimLeft(filePath, "/")
+	if strings.HasPrefix(filePath, "/") {
+		// A server in --local mode answers getFile with a path on its own disk
+		// and serves no downloads.
+		return nil, errors.New("telegram: a Bot API server in local mode does not serve downloads: save the files from the chat by hand, then run sealpost restore <file>")
+	}
+	u := c.base + "/file/bot" + c.token + "/" + filePath
 	var resp *http.Response
 	err := c.retry(ctx, "download", func() (time.Duration, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
@@ -303,9 +316,7 @@ func (c *Client) GetUpdates(ctx context.Context, offset int64, timeout time.Dura
 	if err != nil {
 		return nil, err
 	}
-	err = c.call(ctx, "getUpdates", timeout+apiTimeout, func() (io.Reader, string, error) {
-		return bytes.NewReader(b), "application/json", nil
-	}, &out)
+	err = c.call(ctx, "getUpdates", timeout+apiTimeout, jsonRequest(b), &out)
 	return out, err
 }
 
@@ -316,19 +327,32 @@ func (c *Client) PinChatMessage(ctx context.Context, chatID, messageID int64) er
 
 // Plumbing -----------------------------------------------------------------
 
-const (
-	apiTimeout    = 60 * time.Second
-	uploadTimeout = 15 * time.Minute
-)
+const apiTimeout = 60 * time.Second
+
+// uploadTimeout allows 15 minutes plus a second per MB.
+func uploadTimeout(size int64) time.Duration {
+	return 15*time.Minute + time.Duration(size/1_000_000)*time.Second
+}
+
+// request is one HTTP request body. Every attempt gets a fresh one.
+type request struct {
+	body        io.Reader
+	size        int64
+	contentType string
+}
+
+func jsonRequest(b []byte) func() request {
+	return func() request {
+		return request{body: bytes.NewReader(b), size: int64(len(b)), contentType: "application/json"}
+	}
+}
 
 func (c *Client) callJSON(ctx context.Context, method string, req any, out any) error {
 	b, err := json.Marshal(req)
 	if err != nil {
 		return err
 	}
-	return c.call(ctx, method, apiTimeout, func() (io.Reader, string, error) {
-		return bytes.NewReader(b), "application/json", nil
-	}, out)
+	return c.call(ctx, method, apiTimeout, jsonRequest(b), out)
 }
 
 type envelope struct {
@@ -341,19 +365,17 @@ type envelope struct {
 	} `json:"parameters"`
 }
 
-func (c *Client) call(ctx context.Context, method string, timeout time.Duration, body func() (io.Reader, string, error), out any) error {
+func (c *Client) call(ctx context.Context, method string, timeout time.Duration, newRequest func() request, out any) error {
 	return c.retry(ctx, method, func() (time.Duration, error) {
-		rd, ct, err := body()
-		if err != nil {
-			return 0, err
-		}
+		r := newRequest()
 		cctx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
-		req, err := http.NewRequestWithContext(cctx, http.MethodPost, c.base+"/bot"+c.token+"/"+method, rd)
+		req, err := http.NewRequestWithContext(cctx, http.MethodPost, c.base+"/bot"+c.token+"/"+method, r.body)
 		if err != nil {
 			return 0, c.redact(err)
 		}
-		req.Header.Set("Content-Type", ct)
+		req.ContentLength = r.size
+		req.Header.Set("Content-Type", r.contentType)
 		resp, err := c.opt.HTTP.Do(req)
 		if err != nil {
 			return 0, &transient{c.redact(err)}

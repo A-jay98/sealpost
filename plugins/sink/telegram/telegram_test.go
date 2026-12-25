@@ -342,12 +342,14 @@ func TestSettingsValidation(t *testing.T) {
 	os.WriteFile(tok, []byte("t"), 0o600)
 	deps := plugin.Deps{Clients: &plugin.ClientPool{}, State: e.dir}
 	for name, cfg := range map[string]string{
-		"no token":       `{"chat_id":1}`,
-		"part too big":   fmt.Sprintf(`{"bot_token_file":%q,"part_bytes":20000001}`, tok),
-		"single too big": fmt.Sprintf(`{"bot_token_file":%q,"single_bytes":49000001}`, tok),
-		"negative part":  fmt.Sprintf(`{"bot_token_file":%q,"part_bytes":-1}`, tok),
-		"unknown key":    fmt.Sprintf(`{"bot_token_file":%q,"nope":1}`, tok),
-		"missing file":   `{"bot_token_file":"/nonexistent/tok"}`,
+		"no token":                              `{"chat_id":1}`,
+		"part too big":                          fmt.Sprintf(`{"bot_token_file":%q,"part_bytes":20000001}`, tok),
+		"single too big":                        fmt.Sprintf(`{"bot_token_file":%q,"api_url":"http://127.0.0.1:1","single_bytes":2000000001}`, tok),
+		"single too big without a local server": fmt.Sprintf(`{"bot_token_file":%q,"single_bytes":49000001}`, tok),
+		"single too big for the public server":  fmt.Sprintf(`{"bot_token_file":%q,"api_url":"https://api.telegram.org/","single_bytes":49000001}`, tok),
+		"negative part":                         fmt.Sprintf(`{"bot_token_file":%q,"part_bytes":-1}`, tok),
+		"unknown key":                           fmt.Sprintf(`{"bot_token_file":%q,"nope":1}`, tok),
+		"missing file":                          `{"bot_token_file":"/nonexistent/tok"}`,
 	} {
 		if _, err := New("tg", json.RawMessage(cfg), deps); err == nil {
 			t.Errorf("%s: want error", name)
@@ -355,6 +357,9 @@ func TestSettingsValidation(t *testing.T) {
 	}
 	if _, err := New("tg", json.RawMessage(fmt.Sprintf(`{"bot_token_file":%q,"part_bytes":20000000}`, tok)), deps); err != nil {
 		t.Errorf("max part_bytes rejected: %v", err)
+	}
+	if _, err := New("tg", json.RawMessage(fmt.Sprintf(`{"bot_token_file":%q,"api_url":"http://127.0.0.1:1","single_bytes":2000000000}`, tok)), deps); err != nil {
+		t.Errorf("max single_bytes on a local server rejected: %v", err)
 	}
 	// Restore mode: no chat_id needed to build the sink, but storing needs it.
 	s, _ := New("tg", json.RawMessage(fmt.Sprintf(`{"bot_token_file":%q}`, tok)), plugin.Deps{Clients: &plugin.ClientPool{}})
@@ -395,7 +400,7 @@ func TestSingleMessage(t *testing.T) {
 		}
 	}
 
-	big, bdata := object(t, "app", "r3", maxSingleBytes+1)
+	big, bdata := object(t, "app", "r3", defaultSingleBytes+1)
 	if loc, err = s.Put(context.Background(), big, &memCP{}); err != nil {
 		t.Fatal(err)
 	}
@@ -404,6 +409,18 @@ func TestSingleMessage(t *testing.T) {
 	}
 	if got, err := readAll(t, s, loc); err != nil || !bytes.Equal(got, bdata) {
 		t.Errorf("split roundtrip: %v", err)
+	}
+}
+
+func TestLargeSingleOnLocalServer(t *testing.T) {
+	e := newEnv(t)
+	s := e.sink(t, "botA", 0, `,"single_bytes":2000000000`)
+	obj, data := object(t, "app", "r1", defaultSingleBytes+1)
+	if _, err := s.Put(context.Background(), obj, &memCP{}); err != nil {
+		t.Fatal(err)
+	}
+	if live := e.fake.Live(); len(live) != 1 || !bytes.Equal(live[0].Data, data) {
+		t.Fatalf("want one whole document, got %d messages", len(live))
 	}
 }
 

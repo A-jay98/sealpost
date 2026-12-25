@@ -397,7 +397,8 @@ Both use one bot client per token, with 429 `retry_after` handling and a configu
 ### 8.1 `telegram` sink
 
 - Settings: `bot_token_file`, `chat_id` (required to store, not to restore), `api_url`, `single_bytes`
-  (1 to 49 000 000, default 49 000 000, or `part_bytes` when only that is set), `part_bytes`
+  (default 49 000 000, or `part_bytes` when only that is set; at most 49 000 000, or 2 000 000 000
+  with a local server, below), `part_bytes`
   (1 to 20 000 000), `topics`. The topic cache is `topics.json` in the plugin state dir, guarded by a
   file lock and keyed by chat id.
 - Chat: a **forum supergroup** (channels have no topics). The bot needs "manage topics" and
@@ -409,6 +410,12 @@ Both use one bot client per token, with 429 `retry_after` handling and a configu
   message; the locator embeds the index instead (`index`). Bots can upload 50 MB but download only
   20 MB, so an object between the two must be saved from the chat by hand to restore it. Set
   `single_bytes` to 20000000 to keep every object fetchable with the bot token.
+- Local Bot API server: a self-hosted `telegram-bot-api --local` takes uploads of up to 2000 MB.
+  Point `api_url` at it and raise `single_bytes`; the default stays 49 MB because a server without
+  `--local` keeps the public limits. Uploads are streamed, never held in memory. Such a server
+  answers `getFile` with a path on its own disk, so runs sent through it are restored from files
+  saved by hand. The server drops a request 500 s after receiving it, so an upload to Telegram that
+  takes longer counts as failed and is sent again.
 - Parts: a larger object is cut into `part_bytes` pieces (default 19 MiB, max 20 000 000, since
   `getFile` only serves files up to 20 MB). Each part is a `sendDocument`
   (`<job>-<run>.part0001of0003`, silent). The checkpoint stores `message_id`, `file_id`, size and

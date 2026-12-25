@@ -1,8 +1,10 @@
 package telegram
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -100,5 +102,47 @@ func TestBadAPIURL(t *testing.T) {
 	}
 	if _, err := New("", Options{}); err == nil {
 		t.Error("want error for empty token")
+	}
+}
+
+func TestSendDocumentStreamsAndRetries(t *testing.T) {
+	data := []byte("some file content")
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if r.ContentLength <= int64(len(data)) {
+			t.Errorf("Content-Length = %d", r.ContentLength)
+		}
+		f, h, err := r.FormFile("document")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := io.ReadAll(f); string(got) != string(data) || h.Filename != "a.age" || r.FormValue("chat_id") != "5" || r.FormValue("caption") != "hi" {
+			t.Errorf("bad request: %q %q %v", got, h.Filename, r.Form)
+		}
+		if calls == 1 {
+			w.WriteHeader(502)
+			return
+		}
+		io.WriteString(w, `{"ok":true,"result":{"message_id":9}}`)
+	}))
+	defer srv.Close()
+	c, err := New("T", Options{APIURL: srv.URL, Sleep: func(context.Context, time.Duration) error { return nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := c.SendDocument(context.Background(), SendDocumentParams{ChatID: 5, Filename: "a.age", Caption: "hi", Body: bytes.NewReader(data), Size: int64(len(data))})
+	if err != nil || m.MessageID != 9 || calls != 2 {
+		t.Fatalf("m=%v err=%v calls=%d", m, err, calls)
+	}
+}
+
+func TestDownloadFromLocalModeServer(t *testing.T) {
+	c, err := New("T", Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Download(context.Background(), "/var/lib/bot/file"); err == nil || !strings.Contains(err.Error(), "by hand") {
+		t.Errorf("want advice to save the file by hand, got %v", err)
 	}
 }
