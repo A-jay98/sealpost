@@ -146,3 +146,26 @@ func TestDownloadFromLocalModeServer(t *testing.T) {
 		t.Errorf("want advice to save the file by hand, got %v", err)
 	}
 }
+
+func TestLargeUploadNotResentAfterLostConnection(t *testing.T) {
+	for size, want := range map[int64]int{maxResend: 5, maxResend + 1: 1} {
+		calls := 0
+		c, err := New("T", Options{
+			HTTP: &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
+				calls++
+				return nil, io.ErrUnexpectedEOF
+			})},
+			Sleep: func(context.Context, time.Duration) error { return nil },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.SendDocument(context.Background(), SendDocumentParams{Body: bytes.NewReader(nil), Size: size}); err == nil || calls != want {
+			t.Errorf("size %d: err=%v calls=%d, want %d", size, err, calls, want)
+		}
+	}
+}
+
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

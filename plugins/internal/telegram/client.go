@@ -198,6 +198,7 @@ func (c *Client) SendDocument(ctx context.Context, p SendDocumentParams) (*Messa
 			body:        io.MultiReader(bytes.NewReader(head), io.NewSectionReader(p.Body, 0, p.Size), bytes.NewReader(tail)),
 			size:        int64(buf.Len()) + p.Size,
 			contentType: w.FormDataContentType(),
+			once:        p.Size > maxResend,
 		}
 	}, &m)
 	if err != nil {
@@ -329,6 +330,11 @@ func (c *Client) PinChatMessage(ctx context.Context, chatID, messageID int64) er
 
 const apiTimeout = 60 * time.Second
 
+// maxResend is the largest upload sent again right after a lost connection.
+// A local server hangs up on a slow large upload but may still post it, so
+// each attempt could add another copy; those are left to the run's own retry.
+const maxResend = 50_000_000
+
 // uploadTimeout allows 15 minutes plus a second per MB.
 func uploadTimeout(size int64) time.Duration {
 	return 15*time.Minute + time.Duration(size/1_000_000)*time.Second
@@ -339,6 +345,7 @@ type request struct {
 	body        io.Reader
 	size        int64
 	contentType string
+	once        bool // a lost connection is final, not retried
 }
 
 func jsonRequest(b []byte) func() request {
@@ -378,6 +385,9 @@ func (c *Client) call(ctx context.Context, method string, timeout time.Duration,
 		req.Header.Set("Content-Type", r.contentType)
 		resp, err := c.opt.HTTP.Do(req)
 		if err != nil {
+			if r.once {
+				return 0, c.redact(err)
+			}
 			return 0, &transient{c.redact(err)}
 		}
 		defer resp.Body.Close()
