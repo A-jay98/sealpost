@@ -29,7 +29,8 @@ machine that made the backup is not needed, and neither is the bot.
 `KEY_FILE` is your age private key. The result goes to `./<job>-<run>` (or
 `--out DIR`). Every restored file is checked against its recorded hash.
 
-A backup over 49 MB doesn't fit in one bot message, so it arrives as
+A backup over 49 MB doesn't fit in one bot message (2000 MB with a
+[local Bot API server](docs/design.md#81-telegram-sink)), so it arrives as
 `.partNNNNofNNNN` files and an `.index.json`. Save them all to one folder and
 pass the `.index.json` instead. With many parts, save only the index and add
 `--set bot_token_file=./token` to download the rest through the bot that sent

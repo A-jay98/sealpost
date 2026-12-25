@@ -1,8 +1,10 @@
 package telegram
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -102,3 +104,68 @@ func TestBadAPIURL(t *testing.T) {
 		t.Error("want error for empty token")
 	}
 }
+
+func TestSendDocumentStreamsAndRetries(t *testing.T) {
+	data := []byte("some file content")
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if r.ContentLength <= int64(len(data)) {
+			t.Errorf("Content-Length = %d", r.ContentLength)
+		}
+		f, h, err := r.FormFile("document")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := io.ReadAll(f); string(got) != string(data) || h.Filename != "a.age" || r.FormValue("chat_id") != "5" || r.FormValue("caption") != "hi" {
+			t.Errorf("bad request: %q %q %v", got, h.Filename, r.Form)
+		}
+		if calls == 1 {
+			w.WriteHeader(502)
+			return
+		}
+		io.WriteString(w, `{"ok":true,"result":{"message_id":9}}`)
+	}))
+	defer srv.Close()
+	c, err := New("T", Options{APIURL: srv.URL, Sleep: func(context.Context, time.Duration) error { return nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := c.SendDocument(context.Background(), SendDocumentParams{ChatID: 5, Filename: "a.age", Caption: "hi", Body: bytes.NewReader(data), Size: int64(len(data))})
+	if err != nil || m.MessageID != 9 || calls != 2 {
+		t.Fatalf("m=%v err=%v calls=%d", m, err, calls)
+	}
+}
+
+func TestDownloadFromLocalModeServer(t *testing.T) {
+	c, err := New("T", Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Download(context.Background(), "/var/lib/bot/file"); err == nil || !strings.Contains(err.Error(), "by hand") {
+		t.Errorf("want advice to save the file by hand, got %v", err)
+	}
+}
+
+func TestLargeUploadNotResentAfterLostConnection(t *testing.T) {
+	for size, want := range map[int64]int{maxResend: 5, maxResend + 1: 1} {
+		calls := 0
+		c, err := New("T", Options{
+			HTTP: &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
+				calls++
+				return nil, io.ErrUnexpectedEOF
+			})},
+			Sleep: func(context.Context, time.Duration) error { return nil },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.SendDocument(context.Background(), SendDocumentParams{Body: bytes.NewReader(nil), Size: size}); err == nil || calls != want {
+			t.Errorf("size %d: err=%v calls=%d, want %d", size, err, calls, want)
+		}
+	}
+}
+
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

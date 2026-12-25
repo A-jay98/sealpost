@@ -6,6 +6,7 @@ package telegram
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -18,6 +19,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 
 	"golang.org/x/sys/unix"
@@ -33,7 +35,9 @@ const (
 	defaultPartBytes = 19 << 20
 	maxPartBytes     = tg.MaxDownload
 	// Bots may upload 50 MB; leave room for the rest of the request.
-	maxSingleBytes = 49_000_000
+	defaultSingleBytes = 49_000_000
+	// A local Bot API server (api_url, run with --local) takes 2000 MB.
+	maxSingleBytes = 2_000_000_000
 	maxIndexBytes  = 8 << 20
 )
 
@@ -66,13 +70,16 @@ func New(name string, cfg json.RawMessage, d plugin.Deps) (plugin.Sink, error) {
 		return nil, errors.New("settings: bot_token_file is required")
 	}
 	if s.SingleBytes == 0 {
-		s.SingleBytes = maxSingleBytes
+		s.SingleBytes = defaultSingleBytes
 		if s.PartBytes != 0 {
 			s.SingleBytes = s.PartBytes
 		}
 	}
 	if s.SingleBytes < 1 || s.SingleBytes > maxSingleBytes {
-		return nil, fmt.Errorf("settings: single_bytes must be between 1 and %d (bots can upload at most 50 MB)", maxSingleBytes)
+		return nil, fmt.Errorf("settings: single_bytes must be between 1 and %d (bots can upload at most 2000 MB)", maxSingleBytes)
+	}
+	if s.SingleBytes > defaultSingleBytes && (s.APIURL == "" || strings.TrimRight(s.APIURL, "/") == tg.DefaultAPIURL) {
+		return nil, fmt.Errorf("settings: single_bytes over %d needs api_url to name a local Bot API server (%s takes at most 50 MB)", defaultSingleBytes, tg.DefaultAPIURL)
 	}
 	if s.PartBytes == 0 {
 		s.PartBytes = defaultPartBytes
@@ -179,16 +186,15 @@ func (s *Sink) Put(ctx context.Context, obj plugin.Object, cp plugin.Checkpoint)
 	}
 	n := int((obj.Size + partBytes - 1) / partBytes)
 	st.Parts = st.Parts[:min(len(st.Parts), n)]
-	buf := make([]byte, min(partBytes, obj.Size))
 	for i := len(st.Parts); i < n; i++ {
 		off := int64(i) * partBytes
 		size := min(partBytes, obj.Size-off)
-		data := buf[:size]
-		if _, err := io.ReadFull(io.NewSectionReader(obj.Body, off, size), data); err != nil {
+		body := io.NewSectionReader(obj.Body, off, size)
+		h := sha256.New()
+		if _, err := io.CopyN(h, body, size); err != nil {
 			return plugin.Locator{}, fmt.Errorf("read part %d: %w", i+1, err)
 		}
-		sum := sha256.Sum256(data)
-		doc := tg.SendDocumentParams{ChatID: s.set.ChatID, ThreadID: st.TopicID, Silent: true, Data: data, Filename: partName(obj.Job, obj.Run, i+1, n)}
+		doc := tg.SendDocumentParams{ChatID: s.set.ChatID, ThreadID: st.TopicID, Silent: true, Body: body, Size: size, Filename: partName(obj.Job, obj.Run, i+1, n)}
 		if single {
 			doc.Filename, doc.Silent, doc.Caption = singleName(obj.Job, obj.Run), false, caption(obj, n)
 		}
@@ -199,7 +205,7 @@ func (s *Sink) Put(ctx context.Context, obj plugin.Object, cp plugin.Checkpoint)
 		if msg.Document == nil {
 			return plugin.Locator{}, fmt.Errorf("send part %d/%d: reply has no document", i+1, n)
 		}
-		st.Parts = append(st.Parts, indexPart{N: i + 1, Bytes: size, SHA256: hex.EncodeToString(sum[:]), MessageID: msg.MessageID, FileID: msg.Document.FileID})
+		st.Parts = append(st.Parts, indexPart{N: i + 1, Bytes: size, SHA256: hex.EncodeToString(h.Sum(nil)), MessageID: msg.MessageID, FileID: msg.Document.FileID})
 		if err := cp.Save(&st); err != nil {
 			return plugin.Locator{}, err
 		}
@@ -213,8 +219,9 @@ func (s *Sink) Put(ctx context.Context, obj plugin.Object, cp plugin.Checkpoint)
 	if err != nil {
 		return plugin.Locator{}, err
 	}
+	b = append(b, '\n')
 	msg, err := s.cl.SendDocument(ctx, tg.SendDocumentParams{
-		ChatID: s.set.ChatID, ThreadID: st.TopicID, Data: append(b, '\n'),
+		ChatID: s.set.ChatID, ThreadID: st.TopicID, Body: bytes.NewReader(b), Size: int64(len(b)),
 		Filename: fmt.Sprintf("%s-%s.index.json", obj.Job, obj.Run), Caption: caption(obj, n),
 	})
 	if err != nil {
